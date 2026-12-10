@@ -8,9 +8,10 @@ Servidor Node (sin Express, solo módulos de Node) que:
 - cada 2 segundos (configurable con `TRACK_INTERVAL_MS`) lee los asks frescos de la CLOB en el servidor y guarda el **historial de huecos de arbitraje** en SQLite;
 - expone ese historial y el **análisis de latencia** (duración de cada hueco, tiempo mediano de reacción disponible, huecos por día, conclusión) en `GET /api/history` y en la vista **Historial** de la app;
 - **simula** la ejecución automática del arbitraje mint/merge (solo cálculo y registro, **sin órdenes reales, sin wallets, sin llamadas nuevas a la CLOB**) y la muestra en Historial como **Simulación de ejecución**;
+- tiene un **ejecutor en modo de prueba** (`executor.mjs`) que compra las dos patas en la CLOB cuando la suma baja del umbral, **apagado por defecto**: solo publica órdenes con `LIVE_EXECUTION=1` y credenciales en variables de entorno; si no, registra intentos `dry-run` o `bloqueado` sin red (ver **Ejecución real (modo de prueba)**);
 - `node latencia.mjs` escribe ese análisis en `LATENCIA.md`.
 
-No hay token ni chat ID de Telegram en este proyecto. Se pegan en Ajustes, en el navegador.
+No hay token ni chat ID de Telegram en este proyecto. Se pegan en Ajustes, en el navegador. Tampoco hay llaves privadas ni API keys de Polymarket: van solo en variables de entorno del servidor.
 
 ## Requisitos
 
@@ -75,7 +76,7 @@ Los huecos abiertos salen en verde con su tiempo transcurrido hasta ahora; el pr
 
 ### API
 
-`GET /api/markets` devuelve `{ markets: [{ id, question, event, category, yesAsk, noAsk, sum, margin, url, updatedAt }], stats, source: "clob-best-ask" }`.
+`GET /api/markets` devuelve `{ markets: [{ id, question, event, category, yesAsk, noAsk, sum, margin, url, updatedAt, yesToken, noToken, version, yesBook, noBook }], stats, source: "clob-best-ask" }`. `yesBook`/`noBook` son datos públicos del libro de cada pata (`ask`, `askSize`, `tickSize`, `minOrderSize`, `negRisk`, `version`) que usa el ejecutor.
 
 `GET /api/history` devuelve:
 
@@ -108,6 +109,7 @@ Las horas van en milisegundos desde 1970 (UTC); los campos `*Iso` están en hora
 - Tabla `gap_history`: `id`, `market_id`, `event`, `market`, `sum`, `margin`, `min_sum`, `opened_at`, `closed_at`, `duration_seconds`, y desde esta versión `duration_ms`, `opened_received_at`, `closed_received_at`, `last_seen_at`, `last_seen_sum`, `prev_sample_at`, `sample_interval_ms`, `samples`, `close_sum`. Al arrancar, una base vieja se migra con `ALTER TABLE ADD COLUMN` sin perder filas (y `duration_ms` se rellena con `closed_at − opened_at`).
 - Tabla `gap_samples`: `gap_id`, `at`, `received_at`, `sum`, `yes_ask`, `no_ask` (una fila por lectura dentro de cada hueco).
 - Tabla `execution_simulations` y tabla `simulation_settings` (ver Simulación de ejecución), en la misma base.
+- Tabla `execution_attempts` y tabla `executor_state` (ver Ejecución real), en la misma base.
 - Con archivo (volumen), todo se conserva entre reinicios.
 
 **Importante en Railway:** el disco del servicio se borra en cada redeploy. Para que el historial sobreviva:
@@ -123,7 +125,7 @@ El repo no crea el volumen: `railway.json` no puede declarar volúmenes (Railway
 
 ## Simulación de ejecución
 
-Módulo `simulation.mjs`. **No firma órdenes, no usa wallets ni llaves y no hace peticiones de red**: corre en el servidor sobre las lecturas de la CLOB que el rastreador ya obtiene cada 2 s y solo calcula y escribe en SQLite. No es la ejecución real (eso no está implementado).
+Módulo `simulation.mjs`. **No firma órdenes, no usa wallets ni llaves y no hace peticiones de red**: corre en el servidor sobre las lecturas de la CLOB que el rastreador ya obtiene cada 2 s y solo calcula y escribe en SQLite. No es la ejecución real: esa es el módulo aparte `executor.mjs` (ver **Ejecución real (modo de prueba)**).
 
 **Por defecto está DESACTIVADA.** Se activa en **Ajustes → Simulación de ejecución** (pestaña Radar). Ese ajuste se guarda en el **servidor** (`GET/POST /api/simulation-settings`, tabla `simulation_settings`), no en el navegador, así que la simulación corre aunque la página esté cerrada. Sin volumen se guarda en memoria y se pierde al reiniciar (vuelve a desactivada). Ajustes: activada (sí/no, por defecto no), **umbral de simulación** (por defecto **0.96**, entre 0 y 1; es distinto del umbral de visualización 1.00 del Radar) y **presupuesto por simulación** B (por defecto **100** USDC; es un ajuste del servidor, independiente del campo "Stake máximo" del navegador).
 
@@ -148,6 +150,94 @@ ganancia neta = q · 1 − (stake SÍ + stake NO) − comisión
 
 `GET /api/simulations` devuelve `{ settings, feeRate, simulatedDelayMs, summary, rows, storage }`. `POST /api/simulation-settings` acepta JSON (`Content-Type: application/json`) con `enabled`, `threshold`, `maxStake`; valida y responde 400 si son inválidos. Como el resto del servidor, no tiene autenticación: cualquiera con acceso a la URL puede cambiarlo.
 
+## Ejecución real (modo de prueba) — apagada por defecto
+
+Módulo `executor.mjs`. Es un modo aparte de la simulación (la simulación sigue igual). Corre en el servidor sobre las mismas lecturas del rastreador.
+
+### Qué hace realmente
+
+Cuando la suma de los mejores asks SÍ + NO de un mercado baja del umbral (`EXEC_THRESHOLD`, por defecto **0.96**), **compra las dos patas**: una orden **BUY del token SÍ** y una orden **BUY del token NO**, con la **misma cantidad de tokens q**, al precio del mejor ask, tipo **FOK** (Fill or Kill: cada orden se llena entera o no se llena).
+
+- Stake, igual que la simulación: `q = presupuesto / (askSí + askNo)`, `stake SÍ = q · askSí`, `stake NO = q · askNo`. El presupuesto es el menor entre el **tope por operación** (`EXEC_MAX_STAKE_USD`) y la liquidez disponible en el mejor ask de la pata más corta. q se redondea **hacia abajo** a 2 decimales (precisión de tamaño de la CLOB), así que el total nunca supera el tope. Si q queda por debajo del `min_order_size` del libro, el intento queda **bloqueado**.
+- **No hace ningún "mint" on-chain.** "Mint" (split) en Polymarket es convertir colateral en un par SÍ + NO llamando al contrato; este módulo **no** lo llama. Comprar 1 SÍ + 1 NO por menos de 1 da un par completo que se puede **unir (merge)** por 1 pUSD/USDC o conservar hasta la resolución. **El merge tampoco lo hace este módulo**: queda manual.
+- No hace ventas, no cancela órdenes, no mueve fondos ni aprueba contratos.
+- Solo mercados CTF (los libros sin `version: "v2"`). Los mercados Polymarket Protocol V2 quedan **bloqueados**. Wallets soportadas: EOA (`POLY_SIGNATURE_TYPE=0`, por defecto), Proxy (1) y Safe (2, con `POLY_FUNDER_ADDRESS`). Deposit Wallet (3) no está soportada (requiere envoltura ERC-7739).
+
+### Atomicidad: las dos patas NO van en una sola transacción
+
+En la CLOB de Polymarket las órdenes **se firman off-chain (EIP-712) y se publican por HTTP**; el emparejamiento lo hace la CLOB y la liquidación on-chain ocurre después, por cada operación. **Dos órdenes no quedan dentro de una transacción on-chain atómica.** Por eso:
+
+- El módulo publica las dos patas **juntas en un solo `POST /orders`** (el endpoint de lote de la CLOB), lo más cerca posible en el tiempo.
+- Aun así, **cada orden del lote se procesa por separado**: una puede llenarse y la otra no. Ese caso se registra como **`parcial`**, con **exposición abierta** (`exposure_open = 1`), cuenta como pérdida el **peor caso** (el stake de la pata que entró) y **activa el kill switch**: no hay más ejecuciones hasta revisión manual.
+- Un error de red, un 5xx, una respuesta inesperada o un `delayed` también dejan el resultado **desconocido**: se trata igual (exposición abierta + kill switch).
+- "Si la transacción revierte, solo se pierde el gas" **no aplica** a este flujo: el riesgo real no es un revert, es quedar con **una sola pata** comprada. Con órdenes de la CLOB la liquidación la envía el operador; el módulo no envía transacciones propias.
+
+Lo que dice la documentación pública de Polymarket (consultada el 10 de diciembre de 2026):
+
+- *Place Orders* (https://docs.polymarket.com/developers/CLOB/orders/create-order-batch): "The API is inherently two-step: signing happens locally and submission is a separate HTTP request." Sobre el lote: "`postOrders` accepts between 1 and 15 signed orders per call. Each entry in `responses` can independently be accepted or rejected, so check `ok` on every entry rather than assuming the whole batch succeeded or failed together." Y: "Settlement happens asynchronously after an order matches". Tipos: "Fill or Kill (FOK) — Fills the entire order immediately or does not fill any of it."
+- *Post multiple orders* (https://docs.polymarket.com/api-reference/trade/post-multiple-orders): `POST /orders`, "Creates multiple new orders in the order book. Orders are processed in parallel. Maximum 15 orders per request." Respuesta: un elemento por orden con `success`, `orderID`, `status` (`live`, `matched`, `delayed`) y `errorMsg`.
+- *Authentication* (https://docs.polymarket.com/developers/CLOB/authentication): L2 = cabeceras `POLY_ADDRESS`, `POLY_SIGNATURE`, `POLY_TIMESTAMP`, `POLY_API_KEY`, `POLY_PASSPHRASE`; la firma es HMAC-SHA256 con el `secret` (base64) sobre `timestamp + método + ruta + cuerpo`, en base64 url-safe. Las API keys se crean o derivan con una firma L1 (EIP-712 `ClobAuth`) de la wallet en `POST /auth/api-key` o `GET /auth/derive-api-key`. **Este proyecto no crea ni deriva keys**: se generan fuera y se cargan como variables.
+- El dominio EIP-712 de las órdenes es `Polymarket CTF Exchange`, chain 137, versión `"2"`, contrato `0xE111180000d2663C0091e4f400237545B87B996B` (CTF) o `0xe2222d279d744050d28e00520010520000310F59` (neg risk), según la misma página *Place Orders*.
+- La documentación no menciona ningún modo "todo o nada" para un lote de varias órdenes.
+- La misma página avisa que desde el 14 de diciembre de 2026 (NEX) `POST /order` deja de incluir `transactionsHashes` porque la liquidación ocurre después de la respuesta. El módulo no depende de esos hashes.
+
+### Modos y cómo queda apagado
+
+| Situación | Resultado |
+| --- | --- |
+| Sin variables (por defecto) | **dry-run**: calcula, registra el intento y **no publica**. |
+| `LIVE_EXECUTION` distinto de `1` (`true`, `yes`, `0`, vacío…) con credenciales | **dry-run**: además **firma localmente** las dos órdenes si hay clave; la firma se descarta y no sale del proceso. |
+| `LIVE_EXECUTION=1` y falta cualquier credencial (o la clave tiene formato inválido) | **bloqueado**: no firma ni publica. |
+| `LIVE_EXECUTION=1` y las cuatro credenciales presentes | **live**: firma y publica las dos patas en un `POST /orders`. |
+| `EXEC_KILL_SWITCH=1` o kill switch activo en la base | **bloqueado**. |
+| `EXECUTOR_DISABLED=1` | El ejecutor no evalúa nada. |
+
+Un redeploy **no** publica órdenes por sí solo: solo `LIVE_EXECUTION=1` (exactamente `1`) junto con las credenciales lo permite, y se controla **solo** desde variables de entorno del servidor. La UI no tiene ningún botón para activarlo.
+
+### Variables de entorno (solo nombres; los valores van en Railway, nunca en el repo)
+
+| Variable | Uso | Por defecto |
+| --- | --- | --- |
+| `LIVE_EXECUTION` | `1` habilita la publicación real. Cualquier otro valor = dry-run. | sin definir (dry-run) |
+| `POLY_PRIVATE_KEY` | Clave privada de la **wallet de prueba** (firma EIP-712). Secreta. | — |
+| `POLY_API_KEY` | API key de la CLOB. Secreta. | — |
+| `POLY_API_SECRET` | Secret de la CLOB (base64). Secreta. | — |
+| `POLY_API_PASSPHRASE` | Passphrase de la CLOB. Secreta. | — |
+| `POLY_SIGNATURE_TYPE` | 0 EOA, 1 Proxy, 2 Safe. | 0 |
+| `POLY_FUNDER_ADDRESS` | Dirección (pública) de la Proxy/Safe que tiene los fondos. Obligatoria con tipo 1 o 2. | — |
+| `EXEC_THRESHOLD` | Umbral: se actúa con suma de asks **<** este valor (0–1]. | 0.96 |
+| `EXEC_MAX_STAKE_USD` | Tope de stake total por operación (las dos patas). Máximo aceptado 1000; un valor inválido vuelve al defecto. | 5 |
+| `EXEC_MAX_LOSS_USD` | Pérdida acumulada máxima (peor caso) antes del kill switch. | 10 |
+| `EXEC_KILL_SWITCH` | `1` bloquea todo. | — |
+| `EXECUTOR_DISABLED` | `1` apaga el ejecutor. | — |
+
+Las credenciales se leen **solo** de `process.env` en el momento de firmar o enviar. No se guardan en la base, no salen en `/api/executor` (solo `true`/`false` por variable), ni en logs (el log de arranque solo nombra las que faltan). Los mensajes de error se redactan antes de guardarse.
+
+Para probar en real con saldo mínimo: wallet de prueba **dedicada** con poco pUSD/USDC en Polygon, sus API keys, `EXEC_MAX_STAKE_USD` y `EXEC_MAX_LOSS_USD` bajos y, al final, `LIVE_EXECUTION=1`. No encontré en la documentación una CLOB de testnet: `clob.polymarket.com` opera sobre Polygon mainnet (chain 137), así que "modo de prueba" significa wallet dedicada con saldo mínimo y topes bajos.
+
+### Frenos
+
+- **Tope de stake por operación** (`EXEC_MAX_STAKE_USD`): el total de las dos patas nunca lo supera; además lo limita la liquidez del mejor ask.
+- **Kill switch por pérdida máxima** (`EXEC_MAX_LOSS_USD`): la pérdida acumulada es la suma de `loss_usd` (peor caso: stake de la pata que quedó sola, o los dos stakes si el resultado es desconocido). Se bloquea un intento si la pérdida acumulada más el peor caso de esa operación superaría el máximo, y se **activa** el kill switch si la acumulada llega al máximo.
+- **Kill switch por exposición**: una pata parcial, un resultado desconocido o un envío interrumpido por un reinicio (`in_flight = 1` al arrancar) lo activan.
+- Un solo intento por apertura de hueco y por mercado (se rearma cuando la suma vuelve a ser ≥ umbral), y nunca dos lecturas procesándose a la vez.
+- Se bloquea también si la ganancia neta estimada (comisión 0.02 · p · (1 − p) por pata, como la simulación) no es positiva, si faltan datos del libro o si el precio no cae en el tick.
+
+Rearme del kill switch, **solo** por consola en el servicio (no hay endpoint HTTP):
+
+```bash
+npm run executor:status                                   # muestra kill switch, pérdida acumulada y exposiciones
+node scripts/executor-reset.mjs --confirm "revisé la cuenta"   # marca exposiciones como revisadas y apaga el kill switch
+```
+
+El rearme no borra la pérdida acumulada.
+
+### Registro de cada intento
+
+Tabla `execution_attempts` (misma SQLite): `created_at`, mercado (`market_id`, `event`, `market`, `yes_token`, `no_token`), `yes_ask`, `no_ask`, `sum`, `threshold`, `max_stake`, `budget`, `tokens`, `stake_yes`, `stake_no`, `fee_est`, `net_profit_est`, `mode` (`dry-run`/`live`), `status` (**`bloqueado`, `dry-run`, `enviado`, `parcial`, `fallido`**), `reason`, `signed`, `yes_order_id`, `no_order_id`, `yes_result`, `no_result`, `loss_usd`, `exposure_open`, `in_flight`, `detected_at`, `calculated_at`, `sent_at`, `finished_at`, `latency_ms`. Sin secretos ni firmas. Tabla `executor_state`: estado del kill switch.
+
+`GET /api/executor` (solo lectura; `POST` responde 405) devuelve `{ config, killSwitch, summary, rows, storage }`. La vista Historial muestra la sección **"Ejecución real (modo de prueba)"** en solo lectura, con un aviso de si la ejecución real está apagada.
+
 ## GitHub
 
 1. Descomprime este zip.
@@ -167,6 +257,6 @@ ganancia neta = q · 1 − (stake SÍ + stake NO) − comisión
 npm install
 npm run build   # regenera dist/
 npm start       # http://localhost:5173
-npm test        # historial (máquina de estados, mediana, días, conclusión) y simulación (stake, ganancia, timestamps, persistencia)
+npm test        # historial, simulación y ejecutor (apagado por defecto, bloqueo sin credenciales, tope, kill switch, registro, pata parcial, sin red en dry-run). Sin red: el ejecutor usa dobles.
 node latencia.mjs data/radar98.sqlite LATENCIA.md   # informe de latencia desde una base
 ```

@@ -49,6 +49,7 @@ export function candidatesFromGamma(raw) {
       event: m.events?.[0]?.title || m.eventSlug || "Evento",
       yesToken: String(ids[0]),
       noToken: String(ids[1]),
+      version: m.version ? String(m.version) : null, // "v2" = Polymarket Protocol V2 (el ejecutor no lo soporta)
     });
   }
   return out;
@@ -67,8 +68,35 @@ export function bestAsks(books) {
   return map;
 }
 
+// Metadatos públicos del libro que necesita el ejecutor: mejor ask, tamaño disponible en ese ask, tick, tamaño
+// mínimo, neg_risk y versión. Devuelve Map(asset_id -> info). Solo datos públicos de /books.
+export function bookInfo(books) {
+  const map = new Map();
+  if (!Array.isArray(books)) return map;
+  for (const b of books) {
+    if (!b || !b.asset_id || !Array.isArray(b.asks)) continue;
+    let best = Infinity, size = 0;
+    for (const a of b.asks) {
+      const p = Number(a?.price), s = Number(a?.size);
+      if (!Number.isFinite(p) || p <= 0) continue;
+      if (p < best) { best = p; size = Number.isFinite(s) ? s : 0; }
+      else if (p === best && Number.isFinite(s)) size += s;
+    }
+    if (best === Infinity) continue;
+    const tick = Number(b.tick_size), min = Number(b.min_order_size);
+    map.set(String(b.asset_id), {
+      ask: best, askSize: size,
+      tickSize: Number.isFinite(tick) && tick > 0 ? tick : null,
+      minOrderSize: Number.isFinite(min) && min >= 0 ? min : null,
+      negRisk: b.neg_risk === true,
+      version: b.version ? String(b.version) : null,
+    });
+  }
+  return map;
+}
+
 // Une candidatos con asks; descarta lo que no tenga libro/ask o precios inválidos.
-export function priceCandidates(cands, asks, now = Date.now()) {
+export function priceCandidates(cands, asks, now = Date.now(), info = null) {
   const out = [];
   for (const c of cands) {
     const yes = asks.get(c.yesToken), no = asks.get(c.noToken);
@@ -79,6 +107,9 @@ export function priceCandidates(cands, asks, now = Date.now()) {
       id: c.id, question: c.question, event: c.event, category: c.category,
       yesAsk: yes, noAsk: no, sum, margin: (1 - sum) * 100,
       url: `https://polymarket.com/event/${c.eventSlug || c.slug}`, updatedAt: now,
+      // Para el ejecutor (datos públicos): ids de token y metadatos del libro de cada pata.
+      yesToken: c.yesToken, noToken: c.noToken, version: c.version ?? null,
+      yesBook: info?.get(c.yesToken) ?? null, noBook: info?.get(c.noToken) ?? null,
     });
   }
   return out;
@@ -89,22 +120,23 @@ async function fetchAsks(cands, { clobHost, postBooksFn = postBooks } = {}) {
   const chunks = [];
   for (let i = 0; i < tokens.length; i += CHUNK) chunks.push(tokens.slice(i, i + CHUNK));
   const asks = new Map();
+  const info = new Map();
   let failed = 0;
   const requestedAt = Date.now();
   // 4 peticiones en paralelo como máximo
   for (let i = 0; i < chunks.length; i += 4) {
     const res = await Promise.allSettled(chunks.slice(i, i + 4).map((c) => postBooksFn(c, clobHost)));
-    for (const r of res) { if (r.status === "fulfilled") for (const [k, v] of bestAsks(r.value)) asks.set(k, v); else failed++; }
+    for (const r of res) { if (r.status === "fulfilled") { for (const [k, v] of bestAsks(r.value)) asks.set(k, v); for (const [k, v] of bookInfo(r.value)) info.set(k, v); } else failed++; }
   }
   const receivedAt = Date.now();
   if (chunks.length && failed === chunks.length) throw new Error("CLOB /books falló en todas las peticiones");
-  return { asks, requests: chunks.length, failed, requestedAt, receivedAt };
+  return { asks, info, requests: chunks.length, failed, requestedAt, receivedAt };
 }
 
 export async function fetchPricedMarkets({ gammaHost, clobHost, fetchGammaFn = fetchGamma, postBooksFn = postBooks } = {}) {
   const cands = candidatesFromGamma(await fetchGammaFn(gammaHost));
   const a = await fetchAsks(cands, { clobHost, postBooksFn });
-  const markets = priceCandidates(cands, a.asks, a.receivedAt);
+  const markets = priceCandidates(cands, a.asks, a.receivedAt, a.info);
   return { markets, requestedAt: a.requestedAt, receivedAt: a.receivedAt,
     stats: { gamma: cands.length, priced: markets.length, booksRequests: a.requests, booksFailed: a.failed } };
 }
@@ -119,7 +151,7 @@ export function createFreshReader({ gammaHost, clobHost, gammaTtlMs = 60000, fet
       catch (e) { if (!cands) throw e; } // si Gamma falla, se sigue con la lista anterior
     }
     const a = await fetchAsks(cands, { clobHost, postBooksFn });
-    const markets = priceCandidates(cands, a.asks, a.receivedAt);
+    const markets = priceCandidates(cands, a.asks, a.receivedAt, a.info);
     return { markets, requestedAt: a.requestedAt, receivedAt: a.receivedAt,
       stats: { gamma: cands.length, priced: markets.length, booksRequests: a.requests, booksFailed: a.failed } };
   };

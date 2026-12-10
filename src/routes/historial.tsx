@@ -26,6 +26,24 @@ type SimData = {
   summary: { total: number; testRows: number; profitable: number; notProfitable: number; totalNetProfit: number; avgLatencyMs: number | null; medianLatencyMs: number | null; maxLatencyMs: number | null };
   rows: SimRow[]; storage?: { mode: "file" | "memory"; path: string };
 };
+type ExecRow = {
+  id: number; createdAt: number; marketId: string; event: string; market: string; sum: number; tokens: number | null;
+  stakeYes: number | null; stakeNo: number | null; netProfitEst: number | null; mode: "dry-run" | "live";
+  status: "bloqueado" | "dry-run" | "enviado" | "parcial" | "fallido"; reason: string; signed: boolean;
+  yesOrderId: string | null; noOrderId: string | null; lossUsd: number; exposureOpen: boolean; latencyMs: number | null; isTest: boolean;
+};
+type ExecData = {
+  config: { mode: "desactivado" | "dry-run" | "live-bloqueado" | "live"; live: boolean; forceKill: boolean; threshold: number; maxStakeUsd: number; maxLossUsd: number; orderType: string; credentials: Record<string, boolean>; missingCredentials: string[] };
+  killSwitch: { active: boolean; reason: string | null; at: number | null };
+  summary: { total: number; byStatus: Record<string, number>; cumulativeLossUsd: number; maxLossUsd: number; openExposures: number };
+  rows: ExecRow[];
+};
+const MODE_LABEL: Record<ExecData["config"]["mode"], string> = {
+  "desactivado": "Ejecutor desactivado (EXECUTOR_DISABLED=1)",
+  "dry-run": "Ejecución real APAGADA: modo dry-run (LIVE_EXECUTION no está en 1). Calcula y registra; no publica órdenes.",
+  "live-bloqueado": "LIVE_EXECUTION=1 pero faltan credenciales: no se publica nada, cada intento queda bloqueado.",
+  "live": "Ejecución real ENCENDIDA en el servidor (LIVE_EXECUTION=1 y credenciales presentes).",
+};
 const money = (x: number) => x.toLocaleString("es-CO", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 type History = { summary: Summary; rows: Row[]; generatedAt: number; byDay?: Day[]; firstGap?: Row | null; conclusion?: Conclusion; sampling?: Sampling };
 
@@ -78,6 +96,23 @@ function Historial() {
         const j = (await r.json()) as SimData;
         if (alive) { setSim(j); setSimError(null); }
       } catch (e) { if (alive) setSimError(e instanceof Error ? e.message : "Error"); }
+    };
+    load();
+    const id = setInterval(load, 10000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+
+  const [exec, setExec] = useState<ExecData | null>(null);
+  const [execError, setExecError] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const r = await fetch("/api/executor", { cache: "no-store" });
+        if (!r.ok) throw new Error("API " + r.status);
+        const j = (await r.json()) as ExecData;
+        if (alive) { setExec(j); setExecError(null); }
+      } catch (e) { if (alive) setExecError(e instanceof Error ? e.message : "Error"); }
     };
     load();
     const id = setInterval(load, 10000);
@@ -228,6 +263,50 @@ function Historial() {
             Stake: misma cantidad de tokens SÍ y NO (q = presupuesto / suma de asks; stake SÍ = q · ask SÍ, stake NO = q · ask NO). Ganancia neta = q − (stake SÍ + stake NO) − comisión, con comisión = tasa 0,02 · p · (1 − p) · tokens por pata.
             Latencia total = envío simulado − detección, medida dentro del proceso (sin red ni firma, sin demora artificial: {sim?.simulatedDelayMs ?? 0} ms); una ejecución real sumaría la firma y el envío a la CLOB.
             Una simulación por apertura de hueco bajo el umbral; se rearma cuando la suma vuelve a ser ≥ al umbral. Pasa el cursor sobre una fila para ver los tres timestamps.
+          </p>
+        </section>
+        <section className="sim-section exec-section">
+          <h2>Ejecución real (modo de prueba) <span className="muted">· solo lectura</span></h2>
+          {execError && <div className="banner warn">No se pudo cargar el ejecutor: {execError}</div>}
+          {exec && <div className={"banner " + (exec.config.mode === "live" ? "danger" : "warn")}><b>{MODE_LABEL[exec.config.mode]}</b> Se controla solo con variables de entorno del servidor; no hay botón para activarla desde aquí.</div>}
+          {exec?.killSwitch.active && <div className="banner danger"><b>Kill switch activo:</b> {exec.killSwitch.reason}. Nuevas ejecuciones bloqueadas hasta revisión manual (scripts/executor-reset.mjs).</div>}
+          {exec && (
+            <p className="muted note">
+              Umbral &lt; {exec.config.threshold.toFixed(2)} · tope {money(exec.config.maxStakeUsd)} USD por operación · pérdida acumulada {money(exec.summary.cumulativeLossUsd)} / {money(exec.config.maxLossUsd)} USD · órdenes {exec.config.orderType}
+              {" "}· credenciales: {Object.entries(exec.config.credentials).map(([k, v]) => `${k} ${v ? "✓" : "✗"}`).join(", ")}
+              {exec.summary.openExposures > 0 && <> · <b>{exec.summary.openExposures} exposición(es) abierta(s)</b></>}
+              <br />Intentos: {exec.summary.total} ({Object.entries(exec.summary.byStatus).map(([k, v]) => `${k} ${v}`).join(" · ")}).
+            </p>
+          )}
+          <table>
+            <thead>
+              <tr>
+                <th>Hora</th><th>Mercado</th><th className="num">Suma</th><th className="num">Stake SÍ</th><th className="num">Stake NO</th>
+                <th className="num">Tokens</th><th>Estado</th><th>Motivo</th><th>Órdenes</th><th className="num">Latencia (ms)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(exec?.rows ?? []).map(r => (
+                <tr key={r.id} className={r.exposureOpen || r.status === "parcial" ? "neg" : ""}>
+                  <td>{fmtTime(r.createdAt)}{r.isTest && <span className="tag-test">dato de prueba</span>}</td>
+                  <td>{r.event} · {r.market.slice(0, 60)}</td>
+                  <td className="num">{r.sum.toFixed(4)}</td>
+                  <td className="num">{r.stakeYes != null ? money(r.stakeYes) : "—"}</td>
+                  <td className="num">{r.stakeNo != null ? money(r.stakeNo) : "—"}</td>
+                  <td className="num">{r.tokens != null ? r.tokens.toFixed(2) : "—"}</td>
+                  <td>{r.status}{r.signed && r.status === "dry-run" && <span className="muted"> (firmado local)</span>}</td>
+                  <td className="muted">{r.reason.slice(0, 140)}</td>
+                  <td className="muted">{[r.yesOrderId, r.noOrderId].filter(Boolean).map(x => String(x).slice(0, 10) + "…").join(" / ") || "—"}</td>
+                  <td className="num">{r.latencyMs ?? "—"}</td>
+                </tr>
+              ))}
+              {exec && exec.rows.length === 0 && <tr><td colSpan={10} className="muted">Sin intentos: ningún mercado ha bajado de {exec.config.threshold.toFixed(2)}.</td></tr>}
+              {!exec && !execError && <tr><td colSpan={10} className="muted">Cargando…</td></tr>}
+            </tbody>
+          </table>
+          <p className="muted note">
+            Compra las dos patas (BUY SÍ y BUY NO, misma cantidad de tokens, FOK al mejor ask) publicadas juntas en un POST /orders. No es una transacción atómica:
+            la CLOB procesa cada orden por separado, así que una pata puede entrar y la otra no. Ese caso queda como "parcial", con exposición abierta, y activa el kill switch.
           </p>
         </section>
       </main>

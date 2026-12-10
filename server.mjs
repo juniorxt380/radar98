@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { openDb, getHistory, startTracker, DEFAULT_TRACK_INTERVAL_MS } from "./gaps.mjs";
 import { getPricedMarketsCached, createFreshReader, setLatestReading } from "./clob.mjs";
 import { migrateSimulation, processReadings, getSimulations, getSimulationSettings, setSimulationSettings } from "./simulation.mjs";
+import { createExecutor } from "./executor.mjs";
+import { resolveDbPath } from "./dbpath.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, "dist");
@@ -18,20 +20,19 @@ const trackIntervalMs = Math.max(500, Number.isFinite(envInterval) && envInterva
 const envGammaTtl = Number(process.env.GAMMA_TTL_MS);
 const gammaTtlMs = Number.isFinite(envGammaTtl) && envGammaTtl > 0 ? envGammaTtl : 60000;
 
-// Ruta de la base: DATABASE_PATH si está definida; si no, /data/radar98.sqlite cuando /data existe y se puede escribir;
-// si no hay volumen, SQLite EN MEMORIA (":memory:") para todo el proceso (historial, simulaciones y ajustes de simulación):
-// se pierde al reiniciar o redesplegar.
-function resolveDbPath() {
-  if (process.env.DATABASE_PATH) return { path: process.env.DATABASE_PATH, source: "DATABASE_PATH" };
-  try {
-    if (fs.statSync("/data").isDirectory()) { fs.accessSync("/data", fs.constants.W_OK); return { path: "/data/radar98.sqlite", source: "volumen /data" }; }
-  } catch {}
-  return { path: ":memory:", source: "sin volumen (memoria)" };
-}
+// Ruta de la base (ver dbpath.mjs): DATABASE_PATH, o /data/radar98.sqlite si hay volumen, o memoria.
 const dbInfo = resolveDbPath();
 const dbPath = dbInfo.path;
 const db = migrateSimulation(openDb(dbPath));
 const storage = { path: dbPath, mode: dbPath === ":memory:" ? "memory" : "file", source: dbInfo.source, persistent: dbPath !== ":memory:" };
+// Ejecutor (modo de prueba): apagado por defecto. Solo publica órdenes con LIVE_EXECUTION=1 y credenciales en
+// variables de entorno; si no, registra intentos "dry-run" o "bloqueado" sin red. Ver executor.mjs y README.
+const executor = createExecutor({ db });
+{
+  const pc = executor.publicConfig();
+  console.log(`Ejecutor: ${pc.mode} · umbral < ${pc.threshold} · tope ${pc.maxStakeUsd} USD/operación · pérdida máx. ${pc.maxLossUsd} USD` +
+    (pc.missingCredentials.length ? ` · faltan: ${pc.missingCredentials.join(", ")}` : " · credenciales presentes (valores no se muestran)"));
+}
 console.log(`SQLite: ${dbPath === ":memory:" ? "EN MEMORIA (sin volumen: se pierde al reiniciar)" : dbPath} [${dbInfo.source}]`);
 
 const mime = {
@@ -117,6 +118,14 @@ const server = http.createServer((req, res) => {
     }
     return;
   }
+  if (url === "/api/executor" || url.startsWith("/api/executor?")) {
+    // Solo lectura: estado del ejecutor, kill switch e intentos. No hay ningún endpoint para activarlo.
+    const json = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
+    if (req.method !== "GET") { send(res, 405, JSON.stringify({ error: "method_not_allowed" }), { ...json, Allow: "GET" }); return; }
+    try { send(res, 200, JSON.stringify({ ...executor.view(), storage }), json); }
+    catch (err) { send(res, 500, JSON.stringify({ error: "executor_failed", detail: String(err.message || err) }), json); }
+    return;
+  }
   if (url === "/api/simulation-settings" || url.startsWith("/api/simulation-settings?")) {
     const json = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
     if (req.method === "GET") { send(res, 200, JSON.stringify({ settings: getSimulationSettings(db), storage }), json); return; }
@@ -171,6 +180,8 @@ const stopTracker = trackerEnabled
       setLatestReading(v);
       // Simulación de ejecución: solo cálculo y registro sobre la lectura ya obtenida (sin red, sin órdenes).
       try { processReadings(db, v.markets, { readingAt: at, detectedAt: receivedAt }); } catch (e) { console.error("[simulación] falló:", e.message || e); }
+      // Ejecutor: dry-run por defecto; asíncrono y sin solaparse (si sigue ocupado, se salta esta lectura).
+      executor.processReadings(v.markets, { readingAt: at, detectedAt: receivedAt }).catch((e) => console.error("[ejecutor] falló:", e.message || e));
     } })
   : Object.assign(() => {}, { state: null });
 function trackerInfo() {
