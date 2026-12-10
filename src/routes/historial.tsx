@@ -16,6 +16,17 @@ type Summary = {
 type Day = { day: string; count: number; closedCount: number; openCount: number; avgDurationSeconds: number | null; medianDurationSeconds: number | null };
 type Conclusion = { status: "pending" | "preliminary" | "telegram_insufficient" | "not_met"; text: string; criterion: string; closedCount: number; under30Count: number; under30Share: number | null; medianSeconds: number | null };
 type Sampling = { intervalMs: number | null; uncertaintySeconds: number | null; note: string; timezone: string };
+type SimRow = {
+  id: number; marketId: string; event: string; market: string; yesAsk: number; noAsk: number; sum: number; threshold: number; budget: number; tokens: number;
+  stakeYes: number; stakeNo: number; grossProfit: number; feeRate: number; fee: number; netProfit: number; profitable: boolean;
+  detectedAt: number; calculatedAt: number | null; sentAt: number | null; calcMs: number | null; latencyMs: number | null; isTest: boolean; stillBelow: boolean;
+};
+type SimData = {
+  settings: { enabled: boolean; threshold: number; maxStake: number }; feeRate: number; simulatedDelayMs: number;
+  summary: { total: number; testRows: number; profitable: number; notProfitable: number; totalNetProfit: number; avgLatencyMs: number | null; medianLatencyMs: number | null; maxLatencyMs: number | null };
+  rows: SimRow[]; storage?: { mode: "file" | "memory"; path: string };
+};
+const money = (x: number) => x.toLocaleString("es-CO", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 type History = { summary: Summary; rows: Row[]; generatedAt: number; byDay?: Day[]; firstGap?: Row | null; conclusion?: Conclusion; sampling?: Sampling };
 
 // Segundos con decimales cuando la duración es corta.
@@ -50,6 +61,23 @@ function Historial() {
         const j = (await r.json()) as History;
         if (alive) { setData(j); setTickAt(Date.now()); setError(null); }
       } catch (e) { if (alive) setError(e instanceof Error ? e.message : "Error"); }
+    };
+    load();
+    const id = setInterval(load, 10000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+
+  const [sim, setSim] = useState<SimData | null>(null);
+  const [simError, setSimError] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const r = await fetch("/api/simulations", { cache: "no-store" });
+        if (!r.ok) throw new Error("API " + r.status);
+        const j = (await r.json()) as SimData;
+        if (alive) { setSim(j); setSimError(null); }
+      } catch (e) { if (alive) setSimError(e instanceof Error ? e.message : "Error"); }
     };
     load();
     const id = setInterval(load, 10000);
@@ -158,6 +186,50 @@ function Historial() {
           Los huecos abiertos (en verde) muestran el tiempo transcurrido hasta ahora; el promedio y el máximo los incluyen, la mediana y la tabla por día no.
           {" "}Muestreo cada {interval ? `${fmtDur(interval / 1000)} s` : "—"}: cada duración tiene una incertidumbre de aproximadamente un intervalo, y un hueco que abre y cierra entre dos lecturas no se ve.
         </p>
+        <section className="sim-section">
+          <h2>Simulación de ejecución</h2>
+          {simError && <div className="banner warn">No se pudieron cargar las simulaciones: {simError}</div>}
+          <p className="muted note">
+            Solo cálculo y registro: no firma órdenes, no usa wallets y no llama a la CLOB.
+            {sim ? <> Estado: <b>{sim.settings.enabled ? "activada" : "desactivada"}</b> (se cambia en Ajustes, en la pestaña Radar) · umbral &lt; {sim.settings.threshold.toFixed(2)} · presupuesto {money(sim.settings.maxStake)} USDC · comisión {sim.feeRate} (tasa).</> : " Cargando…"}
+            {sim?.storage?.mode === "memory" && <> <b>Sin volumen: se guarda en memoria y se pierde al reiniciar.</b></>}
+          </p>
+          {sim && sim.summary.total > 0 && (
+            <p className="muted note">
+              {sim.summary.total} simulaciones ({sim.summary.profitable} con ganancia neta positiva, {sim.summary.notProfitable} sin ella) · latencia mediana {sim.summary.medianLatencyMs ?? "—"} ms, promedio {sim.summary.avgLatencyMs != null ? sim.summary.avgLatencyMs.toFixed(1) : "—"} ms, máxima {sim.summary.maxLatencyMs ?? "—"} ms.
+              {sim.summary.testRows > 0 && <> Incluye {sim.summary.testRows} fila(s) de <b>dato de prueba</b>, no son huecos reales.</>}
+            </p>
+          )}
+          <table>
+            <thead>
+              <tr>
+                <th>Hora de detección</th><th>Mercado</th><th className="num">Suma detectada</th><th className="num">Stake SÍ</th><th className="num">Stake NO</th>
+                <th className="num">Tokens por pata</th><th className="num">Ganancia neta (com. {sim?.feeRate ?? 0.02})</th><th className="num">Latencia total (ms)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(sim?.rows ?? []).map(r => (
+                <tr key={r.id} className={r.profitable ? "" : "neg"} title={`detección ${r.detectedAt} · cálculo ${r.calculatedAt} (+${r.calcMs} ms) · envío simulado ${r.sentAt}`}>
+                  <td>{fmtTime(r.detectedAt)}{r.isTest && <span className="tag-test">dato de prueba</span>}</td>
+                  <td>{r.event} · {r.market.slice(0, 60)}</td>
+                  <td className="num">{r.sum.toFixed(4)}</td>
+                  <td className="num">{money(r.stakeYes)}</td>
+                  <td className="num">{money(r.stakeNo)}</td>
+                  <td className="num">{r.tokens.toFixed(2)}</td>
+                  <td className="num">{money(r.netProfit)}{!r.profitable && " (no positiva)"}</td>
+                  <td className="num">{r.latencyMs ?? "—"}</td>
+                </tr>
+              ))}
+              {sim && sim.rows.length === 0 && <tr><td colSpan={8} className="muted">{sim.settings.enabled ? `Aún no hay simulaciones: ningún mercado ha bajado de ${sim.settings.threshold.toFixed(2)} desde que se activó.` : "No hay simulaciones. La simulación está desactivada; actívala en Ajustes."}</td></tr>}
+              {!sim && !simError && <tr><td colSpan={8} className="muted">Cargando…</td></tr>}
+            </tbody>
+          </table>
+          <p className="muted note">
+            Stake: misma cantidad de tokens SÍ y NO (q = presupuesto / suma de asks; stake SÍ = q · ask SÍ, stake NO = q · ask NO). Ganancia neta = q − (stake SÍ + stake NO) − comisión, con comisión = tasa 0,02 · p · (1 − p) · tokens por pata.
+            Latencia total = envío simulado − detección, medida dentro del proceso (sin red ni firma, sin demora artificial: {sim?.simulatedDelayMs ?? 0} ms); una ejecución real sumaría la firma y el envío a la CLOB.
+            Una simulación por apertura de hueco bajo el umbral; se rearma cuando la suma vuelve a ser ≥ al umbral. Pasa el cursor sobre una fila para ver los tres timestamps.
+          </p>
+        </section>
       </main>
     </div>
   );

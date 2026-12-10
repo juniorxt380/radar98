@@ -7,6 +7,7 @@ Servidor Node (sin Express, solo módulos de Node) que:
 - lee los **asks reales** (mejor ask SÍ y NO) de la CLOB de Polymarket y los expone en `GET /api/markets`;
 - cada 2 segundos (configurable con `TRACK_INTERVAL_MS`) lee los asks frescos de la CLOB en el servidor y guarda el **historial de huecos de arbitraje** en SQLite;
 - expone ese historial y el **análisis de latencia** (duración de cada hueco, tiempo mediano de reacción disponible, huecos por día, conclusión) en `GET /api/history` y en la vista **Historial** de la app;
+- **simula** la ejecución automática del arbitraje mint/merge (solo cálculo y registro, **sin órdenes reales, sin wallets, sin llamadas nuevas a la CLOB**) y la muestra en Historial como **Simulación de ejecución**;
 - `node latencia.mjs` escribe ese análisis en `LATENCIA.md`.
 
 No hay token ni chat ID de Telegram en este proyecto. Se pegan en Ajustes, en el navegador.
@@ -100,10 +101,14 @@ Las horas van en milisegundos desde 1970 (UTC); los campos `*Iso` están en hora
 
 ### Base de datos
 
-- Archivo SQLite en la ruta de `DATABASE_PATH`. Si no está definida: `/data/radar98.sqlite` cuando `/data` existe y se puede escribir; si no, `data/radar98.sqlite` junto a `server.mjs`.
+- Ruta de la base, en este orden:
+  1. `DATABASE_PATH`, si está definida;
+  2. `/data/radar98.sqlite`, si `/data` existe y se puede escribir (el volumen de Railway);
+  3. **si no hay volumen: SQLite en memoria (`:memory:`) para todo el proceso.** Esto cambia el comportamiento anterior, que guardaba `data/radar98.sqlite` junto al servidor. Ahora, sin volumen ni `DATABASE_PATH`, **el historial de huecos, las simulaciones y los ajustes de simulación se pierden al reiniciar o redesplegar**. El servidor lo avisa en el log al arrancar y la vista Historial lo indica. Para desarrollo local con archivo: `DATABASE_PATH=data/radar98.sqlite npm start`.
 - Tabla `gap_history`: `id`, `market_id`, `event`, `market`, `sum`, `margin`, `min_sum`, `opened_at`, `closed_at`, `duration_seconds`, y desde esta versión `duration_ms`, `opened_received_at`, `closed_received_at`, `last_seen_at`, `last_seen_sum`, `prev_sample_at`, `sample_interval_ms`, `samples`, `close_sum`. Al arrancar, una base vieja se migra con `ALTER TABLE ADD COLUMN` sin perder filas (y `duration_ms` se rellena con `closed_at − opened_at`).
 - Tabla `gap_samples`: `gap_id`, `at`, `received_at`, `sum`, `yes_ask`, `no_ask` (una fila por lectura dentro de cada hueco).
-- El archivo se conserva entre reinicios del mismo disco.
+- Tabla `execution_simulations` y tabla `simulation_settings` (ver Simulación de ejecución), en la misma base.
+- Con archivo (volumen), todo se conserva entre reinicios.
 
 **Importante en Railway:** el disco del servicio se borra en cada redeploy. Para que el historial sobreviva:
 
@@ -115,6 +120,33 @@ Sin volumen, el historial empieza vacío después de cada deploy.
 El repo no crea el volumen: `railway.json` no puede declarar volúmenes (Railway no lo soporta en Config as Code). Hay que crearlo en el panel o con `railway volume add --mount-path /data`.
 
 `DISABLE_TRACKER=1` apaga el escaneo del servidor (útil solo para pruebas). `TRACK_INTERVAL_MS` (por defecto 2000) y `GAMMA_TTL_MS` (por defecto 60000) ajustan el rastreador.
+
+## Simulación de ejecución
+
+Módulo `simulation.mjs`. **No firma órdenes, no usa wallets ni llaves y no hace peticiones de red**: corre en el servidor sobre las lecturas de la CLOB que el rastreador ya obtiene cada 2 s y solo calcula y escribe en SQLite. No es la ejecución real (eso no está implementado).
+
+**Por defecto está DESACTIVADA.** Se activa en **Ajustes → Simulación de ejecución** (pestaña Radar). Ese ajuste se guarda en el **servidor** (`GET/POST /api/simulation-settings`, tabla `simulation_settings`), no en el navegador, así que la simulación corre aunque la página esté cerrada. Sin volumen se guarda en memoria y se pierde al reiniciar (vuelve a desactivada). Ajustes: activada (sí/no, por defecto no), **umbral de simulación** (por defecto **0.96**, entre 0 y 1; es distinto del umbral de visualización 1.00 del Radar) y **presupuesto por simulación** B (por defecto **100** USDC; es un ajuste del servidor, independiente del campo "Stake máximo" del navegador).
+
+**Detección.** Se simula cuando la suma de asks de un mercado es **menor** que el umbral de simulación (con la simulación activada).
+
+**Regla anti-duplicados.** Una simulación por apertura de hueco bajo el umbral: mientras el mercado siga con suma < umbral no se vuelve a simular; cuando una lectura lo devuelve a suma ≥ umbral se rearma (también con la simulación desactivada), y la próxima vez que baje se simula otra vez. El estado está en la columna `episode_open`, así que sobrevive a un reinicio si hay disco.
+
+**Stake óptimo de dos lados.** Misma cantidad `q` de tokens SÍ y NO (para que cada par se una por 1 USDC):
+
+```
+q        = B / (askSí + askNo)
+stake SÍ = q · askSí        stake NO = q · askNo        (stake SÍ + stake NO = B)
+comisión = 0.02 · askSí · (1 − askSí) · q  +  0.02 · askNo · (1 − askNo) · q
+ganancia neta = q · 1 − (stake SÍ + stake NO) − comisión
+```
+
+**0.02 es la tasa (fee rate)**, no un porcentaje fijo del monto: la fórmula por pata `tasa · p · (1 − p) · tokens` es la misma de `src/lib/simulator.ts`. Este módulo **no** usa el reparto 50/50 de `simulator.ts` (que da cantidades distintas de tokens). Como la ganancia crece linealmente con el stake, el stake óptimo es el presupuesto completo B; lo que se optimiza es el reparto entre patas. Si la ganancia neta no es positiva, la simulación se registra igual y se marca (`profitable = 0`, fila resaltada y "(no positiva)").
+
+**Latencia.** Tres timestamps en ms por simulación: `detected_at` (detección = llegada de la lectura de la CLOB al escáner; `reading_at` guarda además el inicio de esa lectura), `calculated_at` (justo después de calcular los stakes) y `sent_at` ("envío simulado", justo después de registrar el intento en SQLite, sin red). `latency_ms = sent_at − detected_at`. **No hay demora artificial** (`simulated_delay_ms = 0`): la latencia es solo la del proceso (típicamente 0–3 ms) y no incluye firma, red ni confirmación, que una ejecución real sumaría.
+
+**Vista Historial → "Simulación de ejecución"**: hora de detección, mercado, suma detectada, stake SÍ y NO, tokens por pata, ganancia neta tras comisión 0.02 y latencia total en ms; los tres timestamps salen al pasar el cursor. Si no hay simulaciones, lo dice. Las filas con `is_test = 1` (datos de prueba inyectados en pruebas, nunca por el servidor) llevan la etiqueta "dato de prueba".
+
+`GET /api/simulations` devuelve `{ settings, feeRate, simulatedDelayMs, summary, rows, storage }`. `POST /api/simulation-settings` acepta JSON (`Content-Type: application/json`) con `enabled`, `threshold`, `maxStake`; valida y responde 400 si son inválidos. Como el resto del servidor, no tiene autenticación: cualquiera con acceso a la URL puede cambiarlo.
 
 ## GitHub
 
@@ -135,6 +167,6 @@ El repo no crea el volumen: `railway.json` no puede declarar volúmenes (Railway
 npm install
 npm run build   # regenera dist/
 npm start       # http://localhost:5173
-npm test        # máquina de estados, mediana, días, migración y regla de conclusión
+npm test        # historial (máquina de estados, mediana, días, conclusión) y simulación (stake, ganancia, timestamps, persistencia)
 node latencia.mjs data/radar98.sqlite LATENCIA.md   # informe de latencia desde una base
 ```

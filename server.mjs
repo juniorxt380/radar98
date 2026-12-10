@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDb, getHistory, startTracker, DEFAULT_TRACK_INTERVAL_MS } from "./gaps.mjs";
 import { getPricedMarketsCached, createFreshReader, setLatestReading } from "./clob.mjs";
+import { migrateSimulation, processReadings, getSimulations, getSimulationSettings, setSimulationSettings } from "./simulation.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, "dist");
@@ -17,16 +18,21 @@ const trackIntervalMs = Math.max(500, Number.isFinite(envInterval) && envInterva
 const envGammaTtl = Number(process.env.GAMMA_TTL_MS);
 const gammaTtlMs = Number.isFinite(envGammaTtl) && envGammaTtl > 0 ? envGammaTtl : 60000;
 
-// Si no hay DATABASE_PATH: /data/radar98.sqlite cuando /data existe y se puede escribir; si no, data/ junto al servidor.
-function defaultDbPath() {
+// Ruta de la base: DATABASE_PATH si está definida; si no, /data/radar98.sqlite cuando /data existe y se puede escribir;
+// si no hay volumen, SQLite EN MEMORIA (":memory:") para todo el proceso (historial, simulaciones y ajustes de simulación):
+// se pierde al reiniciar o redesplegar.
+function resolveDbPath() {
+  if (process.env.DATABASE_PATH) return { path: process.env.DATABASE_PATH, source: "DATABASE_PATH" };
   try {
-    if (fs.statSync("/data").isDirectory()) { fs.accessSync("/data", fs.constants.W_OK); return "/data/radar98.sqlite"; }
+    if (fs.statSync("/data").isDirectory()) { fs.accessSync("/data", fs.constants.W_OK); return { path: "/data/radar98.sqlite", source: "volumen /data" }; }
   } catch {}
-  return path.join(root, "data", "radar98.sqlite");
+  return { path: ":memory:", source: "sin volumen (memoria)" };
 }
-const dbPath = process.env.DATABASE_PATH || defaultDbPath();
-const db = openDb(dbPath);
-console.log(`Historial SQLite: ${dbPath}`);
+const dbInfo = resolveDbPath();
+const dbPath = dbInfo.path;
+const db = migrateSimulation(openDb(dbPath));
+const storage = { path: dbPath, mode: dbPath === ":memory:" ? "memory" : "file", source: dbInfo.source, persistent: dbPath !== ":memory:" };
+console.log(`SQLite: ${dbPath === ":memory:" ? "EN MEMORIA (sin volumen: se pierde al reiniciar)" : dbPath} [${dbInfo.source}]`);
 
 const mime = {
   ".html": "text/html; charset=utf-8",
@@ -103,6 +109,39 @@ const server = http.createServer((req, res) => {
     }
     return;
   }
+  if (url === "/api/simulations" || url.startsWith("/api/simulations?")) {
+    try {
+      send(res, 200, JSON.stringify({ ...getSimulations(db), storage }), { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+    } catch (err) {
+      send(res, 500, JSON.stringify({ error: "simulations_failed", detail: String(err.message || err) }), { "Content-Type": "application/json; charset=utf-8" });
+    }
+    return;
+  }
+  if (url === "/api/simulation-settings" || url.startsWith("/api/simulation-settings?")) {
+    const json = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
+    if (req.method === "GET") { send(res, 200, JSON.stringify({ settings: getSimulationSettings(db), storage }), json); return; }
+    if (req.method === "POST") {
+      // Solo application/json (un formulario cruzado de otro sitio no puede enviarlo sin preflight CORS).
+      if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) { send(res, 415, JSON.stringify({ error: "content_type", detail: "usa application/json" }), json); return; }
+      const chunks = []; let size = 0, tooBig = false;
+      req.on("data", (c) => { size += c.length; if (size > 4096) tooBig = true; else chunks.push(c); });
+      req.on("end", () => {
+        if (tooBig) { send(res, 413, JSON.stringify({ error: "too_large" }), json); return; }
+        let body;
+        try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { send(res, 400, JSON.stringify({ error: "bad_json" }), json); return; }
+        if (!body || typeof body !== "object" || Array.isArray(body)) { send(res, 400, JSON.stringify({ error: "bad_body" }), json); return; }
+        try {
+          const r = setSimulationSettings(db, body);
+          send(res, r.ok ? 200 : 400, JSON.stringify(r.ok ? { settings: r.settings, storage } : { error: "invalid", details: r.errors, settings: r.settings }), json);
+        } catch (err) {
+          send(res, 500, JSON.stringify({ error: "settings_failed", detail: String(err.message || err) }), json);
+        }
+      });
+      return;
+    }
+    send(res, 405, JSON.stringify({ error: "method_not_allowed" }), { ...json, Allow: "GET, POST" });
+    return;
+  }
   if (url === "/gamma" || url.startsWith("/gamma/") || url.startsWith("/gamma?")) {
     proxyGamma(req, res);
     return;
@@ -128,7 +167,11 @@ const server = http.createServer((req, res) => {
 // con /api/markets, así el navegador no genera peticiones extra.
 const trackerEnabled = process.env.DISABLE_TRACKER !== "1";
 const stopTracker = trackerEnabled
-  ? startTracker(db, { getMarkets: createFreshReader({ gammaHost, clobHost, gammaTtlMs }), intervalMs: trackIntervalMs, onTick: (v) => setLatestReading(v) })
+  ? startTracker(db, { getMarkets: createFreshReader({ gammaHost, clobHost, gammaTtlMs }), intervalMs: trackIntervalMs, onTick: (v, at, receivedAt) => {
+      setLatestReading(v);
+      // Simulación de ejecución: solo cálculo y registro sobre la lectura ya obtenida (sin red, sin órdenes).
+      try { processReadings(db, v.markets, { readingAt: at, detectedAt: receivedAt }); } catch (e) { console.error("[simulación] falló:", e.message || e); }
+    } })
   : Object.assign(() => {}, { state: null });
 function trackerInfo() {
   const st = stopTracker.state;
