@@ -1,0 +1,1 @@
+export type Market={id:string;question:string;event:string;category:string;yesAsk:number;noAsk:number;sum:number;margin:number;url:string;updatedAt:number};export type Settings={threshold:number;telegramToken:string;telegramChatId:string;telegramEnabled:boolean;autoExec:boolean;autoExecMinMargin:number;maxStake:number};

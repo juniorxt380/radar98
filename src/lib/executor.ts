@@ -1,0 +1,5 @@
+import type { Market,Settings } from "./types";
+import { sendTelegram,formatAlert } from "./telegram";
+export type ExecLog={at:number;marketId:string;event:string;action:"blocked";detail:string;margin:number}
+const logs:ExecLog[]=[];export function getLogs(){return logs.slice(-50)}
+export async function maybeExecute(market:Market,settings:Settings):Promise<ExecLog|null>{if(!settings.autoExec||market.margin<settings.autoExecMinMargin||settings.maxStake<=0)return null;const detail=`Auto-exec v1: margen ${market.margin.toFixed(2)}% >= ${settings.autoExecMinMargin}% stake max ${settings.maxStake}. Orden lista, requiere confirmacion manual.`;const e:ExecLog={at:Date.now(),marketId:market.id,event:market.event,action:"blocked",detail,margin:market.margin};logs.push(e);if(settings.telegramEnabled&&settings.telegramToken&&settings.telegramChatId){try{await sendTelegram(settings.telegramToken,settings.telegramChatId,"⚠️ "+formatAlert(market)+"\n"+detail)}catch{}}return e}

@@ -1,0 +1,3 @@
+import type { Settings } from "./types";
+const KEY="radar98_settings";
+const defaults:Settings={threshold:1,telegramToken:"",telegramChatId:"",telegramEnabled:false,autoExec:false,autoExecMinMargin:2,maxStake:100};export function loadSettings():Settings{try{const r=localStorage.getItem(KEY);return r?{...defaults,...JSON.parse(r)}:defaults}catch{return defaults}}export function saveSettings(s:Settings){localStorage.setItem(KEY,JSON.stringify(s))}
