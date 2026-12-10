@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import https from "node:https";
 import http from "node:http";
-import { openDb } from "../gaps.mjs";
+import { openTestDb as openDb } from "./helpers.mjs";
 import {
   createExecutor, readExecutorConfig, planOrders, classifyBatch, signLegs, l2Headers, getKillSwitch, tripKillSwitch,
   resetKillSwitch, cumulativeLoss, STATUS, DEFAULTS, EXCHANGES,
@@ -24,14 +24,22 @@ const fakeSigner = () => { const calls = []; const fn = async (plan) => { calls.
 const fakeTransport = (reply) => { const calls = []; const fn = async (req) => { calls.push(req); return typeof reply === "function" ? reply(req) : reply; }; fn.calls = calls; return fn; };
 const matched = (id) => ({ success: true, orderID: id, status: "matched", errorMsg: "" });
 const rejected = (msg) => ({ success: false, orderID: "", status: "", errorMsg: msg });
-const rows = (db) => db.prepare("SELECT * FROM execution_attempts ORDER BY id").all();
+const rows = (db) => db.all("SELECT * FROM execution_attempts ORDER BY id");
 
 // Bloquea toda la red del proceso mientras corre fn; cuenta los intentos.
 async function withNoNetwork(fn) {
   const orig = { https: https.request, httpsGet: https.get, http: http.request, httpGet: http.get, fetch: globalThis.fetch };
   let calls = 0;
   const boom = () => { calls++; throw new Error("RED PROHIBIDA EN PRUEBAS"); };
-  https.request = boom; https.get = boom; http.request = boom; http.get = boom; globalThis.fetch = async () => boom();
+  // Única excepción: con RADAR98_TEST_DB=libsql-url la base de prueba (sqld local) se habla por fetch; se deja pasar
+  // SOLO ese host. Cualquier otra petición cuenta como red prohibida.
+  const dbHost = process.env.RADAR98_TEST_DB === "libsql-url" ? new URL(process.env.RADAR98_TEST_LIBSQL_URL).host : null;
+  const fetchGuard = async (input, init) => {
+    const u = new URL(typeof input === "string" ? input : input.url ?? String(input));
+    if (dbHost && u.host === dbHost) return orig.fetch(input, init);
+    return boom();
+  };
+  https.request = boom; https.get = boom; http.request = boom; http.get = boom; globalThis.fetch = fetchGuard;
   try { await fn(); } finally { https.request = orig.https; https.get = orig.httpsGet; http.request = orig.http; http.get = orig.httpGet; globalThis.fetch = orig.fetch; }
   return calls;
 }
@@ -43,17 +51,17 @@ test("apagado por defecto: sin variables queda en dry-run, no firma ni publica",
   assert.equal(cfg.maxStakeUsd, DEFAULTS.maxStakeUsd);
   assert.equal(cfg.maxLossUsd, DEFAULTS.maxLossUsd);
   for (const v of ["0", "true", "yes", "1 ", "on"]) assert.equal(readExecutorConfig({ LIVE_EXECUTION: v }).live, false, `LIVE_EXECUTION=${JSON.stringify(v)} no debe activar`);
-  const db = openDb(":memory:");
+  const db = (await openDb(":memory:"));
   const transport = fakeTransport({ status: 200, json: [matched("a"), matched("b")] });
   const signer = fakeSigner();
-  const ex = createExecutor({ db, env: {}, transport, signer, now: clock() });
+  const ex = (await createExecutor({ db, env: {}, transport, signer, now: clock() }));
   assert.equal(ex.publicConfig().mode, "dry-run");
   const out = await ex.processReadings([reading(1, 0.45, 0.5)], { detectedAt: 1 });
   assert.equal(out.attempts.length, 1);
   assert.equal(out.attempts[0].status, STATUS.DRY_RUN);
   assert.equal(transport.calls.length, 0, "no publica");
   assert.equal(signer.calls.length, 0, "sin clave no firma");
-  const [r] = rows(db);
+  const [r] = (await rows(db));
   assert.equal(r.status, "dry-run");
   assert.equal(r.mode, "dry-run");
   assert.match(r.reason, /LIVE_EXECUTION no está en 1/);
@@ -61,29 +69,29 @@ test("apagado por defecto: sin variables queda en dry-run, no firma ni publica",
 });
 
 test("dry-run con credenciales: firma localmente pero no publica", async () => {
-  const db = openDb(":memory:");
+  const db = (await openDb(":memory:"));
   const transport = fakeTransport({ status: 200, json: [matched("a"), matched("b")] });
   const signer = fakeSigner();
-  const ex = createExecutor({ db, env: { ...FAKE, POLY_PRIVATE_KEY: ephemeralKey() }, transport, signer, now: clock() });
+  const ex = (await createExecutor({ db, env: { ...FAKE, POLY_PRIVATE_KEY: ephemeralKey() }, transport, signer, now: clock() }));
   const out = await ex.processReadings([reading(1, 0.45, 0.5)]);
   assert.equal(out.attempts[0].status, STATUS.DRY_RUN);
   assert.equal(signer.calls.length, 1);
   assert.equal(transport.calls.length, 0);
-  assert.equal(rows(db)[0].signed, 1);
-  assert.match(rows(db)[0].reason, /firmadas localmente y descartadas/);
+  assert.equal((await rows(db))[0].signed, 1);
+  assert.match((await rows(db))[0].reason, /firmadas localmente y descartadas/);
 });
 
 test("dry-run no hace red, ni siquiera con firma EIP-712 real (viem)", async () => {
-  const db = openDb(":memory:");
+  const db = (await openDb(":memory:"));
   const env = { ...FAKE, POLY_PRIVATE_KEY: ephemeralKey() };
   let out;
   const netCalls = await withNoNetwork(async () => {
-    const ex = createExecutor({ db, env, now: clock() }); // transporte y firmante REALES
+    const ex = (await createExecutor({ db, env, now: clock() })); // transporte y firmante REALES
     out = await ex.processReadings([reading(1, 0.45, 0.5), reading(2, 0.4, 0.5)]);
   });
   assert.equal(netCalls, 0);
   assert.deepEqual(out.attempts.map((a) => a.status), [STATUS.DRY_RUN, STATUS.DRY_RUN]);
-  assert.ok(rows(db).every((r) => r.signed === 1));
+  assert.ok((await rows(db)).every((r) => r.signed === 1));
 });
 
 test("firma EIP-712: dominio CTF/neg risk de la documentación y firmante recuperable", async () => {
@@ -117,20 +125,20 @@ test("bloqueo sin credenciales: LIVE_EXECUTION=1 sin llaves no envía nada", asy
     { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: "no-es-una-clave" },   // formato inválido
     { LIVE_EXECUTION: "1", POLY_PRIVATE_KEY: ephemeralKey(), POLY_API_KEY: "x" }, // faltan secret y passphrase
   ]) {
-    const db = openDb(":memory:");
+    const db = (await openDb(":memory:"));
     const transport = fakeTransport({ status: 200, json: [matched("a"), matched("b")] });
     const signer = fakeSigner();
-    const ex = createExecutor({ db, env, transport, signer, now: clock() });
+    const ex = (await createExecutor({ db, env, transport, signer, now: clock() }));
     assert.equal(ex.publicConfig().mode, "live-bloqueado");
     const out = await ex.processReadings([reading(1, 0.45, 0.5)]);
     assert.equal(out.attempts[0].status, STATUS.BLOCKED);
     assert.equal(transport.calls.length, 0);
     assert.equal(signer.calls.length, 0);
-    assert.match(rows(db)[0].reason, /faltan credenciales/);
+    assert.match((await rows(db))[0].reason, /faltan credenciales/);
   }
 });
 
-test("tope de stake: misma cantidad de tokens por pata y total ≤ tope", () => {
+test("tope de stake: misma cantidad de tokens por pata y total ≤ tope", async () => {
   const cfg = readExecutorConfig({ EXEC_MAX_STAKE_USD: "5" });
   const p = planOrders(reading(1, 0.45, 0.5), cfg);
   assert.ok(p.ok);
@@ -152,10 +160,10 @@ test("tope de stake: misma cantidad de tokens por pata y total ≤ tope", () => 
 });
 
 test("tope de stake se respeta en el envío real (doble de transporte)", async () => {
-  const db = openDb(":memory:");
+  const db = (await openDb(":memory:"));
   const transport = fakeTransport({ status: 200, json: [matched("0xaaa"), matched("0xbbb")] });
   const signer = fakeSigner();
-  const ex = createExecutor({ db, env: { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: ephemeralKey(), EXEC_MAX_STAKE_USD: "8" }, transport, signer, now: clock() });
+  const ex = (await createExecutor({ db, env: { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: ephemeralKey(), EXEC_MAX_STAKE_USD: "8" }, transport, signer, now: clock() }));
   const out = await ex.processReadings([reading(1, 0.45, 0.5)], { detectedAt: 1_700_000_000_000 });
   assert.equal(out.attempts[0].status, STATUS.SENT);
   assert.equal(transport.calls.length, 1, "las dos patas en un solo POST /orders");
@@ -167,7 +175,7 @@ test("tope de stake se respeta en el envío real (doble de transporte)", async (
   const usd = body.reduce((a, b) => a + Number(b.order.makerAmount) / 1e6, 0);
   assert.ok(usd <= 8 + 1e-9);
   assert.equal(body[0].order.takerAmount, body[1].order.takerAmount);
-  const r = rows(db)[0];
+  const r = (await rows(db))[0];
   assert.equal(r.status, "enviado");
   assert.equal(r.yes_order_id, "0xaaa");
   assert.equal(r.no_order_id, "0xbbb");
@@ -175,7 +183,7 @@ test("tope de stake se respeta en el envío real (doble de transporte)", async (
   assert.ok(r.latency_ms >= 0);
 });
 
-test("cabeceras L2: HMAC-SHA256 url-safe con timestamp + método + ruta + cuerpo", () => {
+test("cabeceras L2: HMAC-SHA256 url-safe con timestamp + método + ruta + cuerpo", async () => {
   const h = l2Headers({ address: "0xabc", apiKey: "k", secret: FAKE.POLY_API_SECRET, passphrase: "p", method: "post", path: "/orders", body: "[]", ts: 1700000000 });
   const expected = crypto.createHmac("sha256", Buffer.from(FAKE.POLY_API_SECRET, "base64")).update("1700000000POST/orders[]").digest("base64").replace(/\+/g, "-").replace(/\//g, "_");
   assert.equal(h.POLY_SIGNATURE, expected);
@@ -183,57 +191,57 @@ test("cabeceras L2: HMAC-SHA256 url-safe con timestamp + método + ruta + cuerpo
 });
 
 test("kill switch por pérdida máxima: bloquea al alcanzar el máximo y con el peor caso", async () => {
-  const db = openDb(":memory:");
+  const db = (await openDb(":memory:"));
   const transport = fakeTransport({ status: 200, json: [matched("a"), matched("b")] });
-  const ex = createExecutor({ db, env: { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: ephemeralKey(), EXEC_MAX_LOSS_USD: "3" }, transport, signer: fakeSigner(), now: clock() });
+  const ex = (await createExecutor({ db, env: { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: ephemeralKey(), EXEC_MAX_LOSS_USD: "3" }, transport, signer: fakeSigner(), now: clock() }));
   // peor caso de esta operación (≈2,6 USD de la pata NO) + pérdida previa superaría 3 → bloqueado sin enviar
-  db.prepare("INSERT INTO execution_attempts (created_at, market_id, event, market, yes_ask, no_ask, sum, threshold, max_stake, mode, status, reason, loss_usd, detected_at, episode_open) VALUES (1,'x','e','m',0.4,0.5,0.9,0.96,5,'live','parcial','prueba',1.0,1,0)").run();
+  (await db.run("INSERT INTO execution_attempts (created_at, market_id, event, market, yes_ask, no_ask, sum, threshold, max_stake, mode, status, reason, loss_usd, detected_at, episode_open) VALUES (1,'x','e','m',0.4,0.5,0.9,0.96,5,'live','parcial','prueba',1.0,1,0)"));
   let out = await ex.processReadings([reading(1, 0.45, 0.5)]);
   assert.equal(out.attempts[0].status, STATUS.BLOCKED);
   assert.match(out.attempts[0].reason, /superaría la pérdida máxima/);
   assert.equal(transport.calls.length, 0);
   // pérdida acumulada ≥ máximo → se activa el kill switch y todo queda bloqueado
-  db.prepare("UPDATE execution_attempts SET loss_usd = 3.5 WHERE market_id = 'x'").run();
+  (await db.run("UPDATE execution_attempts SET loss_usd = 3.5 WHERE market_id = 'x'"));
   out = await ex.processReadings([reading(2, 0.4, 0.5)]);
   assert.equal(out.attempts[0].status, STATUS.BLOCKED);
-  assert.equal(getKillSwitch(db).active, true);
-  assert.match(getKillSwitch(db).reason, /pérdida acumulada/);
+  assert.equal((await getKillSwitch(db)).active, true);
+  assert.match((await getKillSwitch(db)).reason, /pérdida acumulada/);
   out = await ex.processReadings([reading(3, 0.4, 0.5)]);
   assert.match(out.attempts[0].reason, /kill switch activo/);
   assert.equal(transport.calls.length, 0);
 });
 
 test("kill switch forzado por variable y rearme manual", async () => {
-  const db = openDb(":memory:");
-  let ex = createExecutor({ db, env: { EXEC_KILL_SWITCH: "1" }, transport: fakeTransport({}), signer: fakeSigner(), now: clock() });
+  const db = (await openDb(":memory:"));
+  let ex = (await createExecutor({ db, env: { EXEC_KILL_SWITCH: "1" }, transport: fakeTransport({}), signer: fakeSigner(), now: clock() }));
   let out = await ex.processReadings([reading(1, 0.45, 0.5)]);
   assert.match(out.attempts[0].reason, /EXEC_KILL_SWITCH=1/);
-  tripKillSwitch(db, "prueba");
-  assert.equal(getKillSwitch(db).active, true);
-  resetKillSwitch(db, "revisado en prueba");
-  assert.equal(getKillSwitch(db).active, false);
+  (await tripKillSwitch(db, "prueba"));
+  assert.equal((await getKillSwitch(db)).active, true);
+  (await resetKillSwitch(db, "revisado en prueba"));
+  assert.equal((await getKillSwitch(db)).active, false);
 });
 
 test("pata parcial: una entra y la otra no → 'parcial', exposición abierta y kill switch", async () => {
-  const db = openDb(":memory:");
+  const db = (await openDb(":memory:"));
   const transport = fakeTransport({ status: 200, json: [matched("0xyes"), rejected("order couldn't be fully filled")] });
-  const ex = createExecutor({ db, env: { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: ephemeralKey() }, transport, signer: fakeSigner(), now: clock() });
+  const ex = (await createExecutor({ db, env: { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: ephemeralKey() }, transport, signer: fakeSigner(), now: clock() }));
   let out = await ex.processReadings([reading(1, 0.45, 0.5)]);
   assert.equal(out.attempts[0].status, STATUS.PARTIAL);
-  const r = rows(db)[0];
+  const r = (await rows(db))[0];
   assert.equal(r.status, "parcial");
   assert.equal(r.exposure_open, 1);
   assert.equal(r.yes_order_id, "0xyes");
   assert.match(r.no_result, /rechazada/);
   assert.ok(Math.abs(r.loss_usd - r.stake_yes) < 1e-9, "cuenta como pérdida el peor caso de la pata llena");
-  assert.equal(getKillSwitch(db).active, true);
+  assert.equal((await getKillSwitch(db)).active, true);
   // las siguientes oportunidades quedan bloqueadas sin red
   out = await ex.processReadings([reading(2, 0.4, 0.5)]);
   assert.equal(out.attempts[0].status, STATUS.BLOCKED);
   assert.equal(transport.calls.length, 1);
 });
 
-test("clasificación: rechazo limpio, resultado desconocido y 'delayed'", () => {
+test("clasificación: rechazo limpio, resultado desconocido y 'delayed'", async () => {
   const plan = { stakeYes: 2, stakeNo: 3, netProfit: 0.1 };
   assert.equal(classifyBatch({ status: 400, json: { error: "x" } }, plan).status, STATUS.FAILED);
   assert.equal(classifyBatch({ status: 400, json: { error: "x" } }, plan).ambiguous, false);
@@ -248,53 +256,53 @@ test("clasificación: rechazo limpio, resultado desconocido y 'delayed'", () => 
 });
 
 test("error de red en envío real → 'fallido', exposición desconocida y kill switch", async () => {
-  const db = openDb(":memory:");
+  const db = (await openDb(":memory:"));
   const transport = async () => { throw new Error("socket hang up"); };
-  const ex = createExecutor({ db, env: { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: ephemeralKey() }, transport, signer: fakeSigner(), now: clock() });
+  const ex = (await createExecutor({ db, env: { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: ephemeralKey() }, transport, signer: fakeSigner(), now: clock() }));
   const out = await ex.processReadings([reading(1, 0.45, 0.5)]);
   assert.equal(out.attempts[0].status, STATUS.FAILED);
-  assert.equal(rows(db)[0].exposure_open, 1);
-  assert.equal(getKillSwitch(db).active, true);
+  assert.equal((await rows(db))[0].exposure_open, 1);
+  assert.equal((await getKillSwitch(db)).active, true);
 });
 
 test("registro de intentos: un intento por apertura, campos completos y sin secretos", async () => {
-  const db = openDb(":memory:");
+  const db = (await openDb(":memory:"));
   const key = ephemeralKey();
   const env = { LIVE_EXECUTION: "1", ...FAKE, POLY_PRIVATE_KEY: key };
-  const ex = createExecutor({ db, env, transport: fakeTransport({ status: 200, json: [matched("0x1"), matched("0x2")] }), signer: fakeSigner(), now: clock() });
+  const ex = (await createExecutor({ db, env, transport: fakeTransport({ status: 200, json: [matched("0x1"), matched("0x2")] }), signer: fakeSigner(), now: clock() }));
   await ex.processReadings([reading(1, 0.45, 0.5), reading(2, 0.5, 0.49)]); // 2 está sobre el umbral
   let out = await ex.processReadings([reading(1, 0.45, 0.5)]);
   assert.equal(out.skippedOpen, 1, "no repite mientras sigue bajo el umbral");
   out = await ex.processReadings([reading(1, 0.5, 0.5)]);
   assert.equal(out.rearmed, 1);
   await ex.processReadings([reading(1, 0.44, 0.5)]);
-  const all = rows(db);
+  const all = (await rows(db));
   assert.equal(all.length, 2);
   for (const r of all) {
     for (const k of ["created_at", "market_id", "sum", "stake_yes", "stake_no", "status", "reason", "yes_order_id", "no_order_id", "detected_at"]) assert.ok(r[k] != null, k);
   }
-  const dump = JSON.stringify(all) + JSON.stringify(ex.view()) + JSON.stringify(db.prepare("SELECT * FROM executor_state").all());
+  const dump = JSON.stringify(all) + JSON.stringify((await ex.view())) + JSON.stringify((await db.all("SELECT * FROM executor_state")));
   for (const secret of [key, key.slice(2), FAKE.POLY_API_KEY, FAKE.POLY_API_SECRET, FAKE.POLY_API_PASSPHRASE]) assert.ok(!dump.includes(secret), "secreto filtrado");
-  const pc = ex.view().config;
+  const pc = (await ex.view()).config;
   assert.equal(pc.credentials.POLY_PRIVATE_KEY, true);
   assert.equal(pc.mode, "live");
 });
 
 test("bloqueos de datos: sin libro, mercado V2 y sin ganancia neta", async () => {
-  const db = openDb(":memory:");
-  const ex = createExecutor({ db, env: {}, transport: fakeTransport({}), signer: fakeSigner(), now: clock() });
+  const db = (await openDb(":memory:"));
+  const ex = (await createExecutor({ db, env: {}, transport: fakeTransport({}), signer: fakeSigner(), now: clock() }));
   const out = await ex.processReadings([
     reading(1, 0.45, 0.5, { yesBook: null }),
     reading(2, 0.45, 0.5, { version: "v2" }),
   ]);
   assert.deepEqual(out.attempts.map((a) => a.status), [STATUS.BLOCKED, STATUS.BLOCKED]);
-  const db2 = openDb(":memory:");
-  const ex2 = createExecutor({ db: db2, env: { EXEC_THRESHOLD: "1" }, transport: fakeTransport({}), signer: fakeSigner(), now: clock() });
+  const db2 = (await openDb(":memory:"));
+  const ex2 = (await createExecutor({ db: db2, env: { EXEC_THRESHOLD: "1" }, transport: fakeTransport({}), signer: fakeSigner(), now: clock() }));
   const thin = reading(3, 0.497, 0.5, { yesBook: book(0.497, { tickSize: 0.001 }), noBook: book(0.5, { tickSize: 0.001 }) });
   const o2 = await ex2.processReadings([thin]);
   assert.equal(o2.attempts[0].status, STATUS.BLOCKED);
   assert.match(o2.attempts[0].reason, /sin ganancia neta/);
-  assert.equal(cumulativeLoss(db), 0);
+  assert.equal((await cumulativeLoss(db)), 0);
 });
 
 test("clob.bookInfo: tick, tamaño mínimo, neg_risk y liquidez en el mejor ask", async () => {
@@ -303,11 +311,11 @@ test("clob.bookInfo: tick, tamaño mínimo, neg_risk y liquidez en el mejor ask"
   assert.deepEqual(m.get("9"), { ask: 0.5, askSize: 10, tickSize: 0.01, minOrderSize: 5, negRisk: true, version: null });
 });
 
-test("envío interrumpido por reinicio activa el kill switch al arrancar", () => {
-  const db = openDb(":memory:");
-  createExecutor({ db, env: {} });
-  db.prepare("INSERT INTO execution_attempts (created_at, market_id, event, market, yes_ask, no_ask, sum, threshold, max_stake, mode, status, reason, in_flight, detected_at) VALUES (1,'x','e','m',0.4,0.5,0.9,0.96,5,'live','fallido','envío en curso',1,1)").run();
-  createExecutor({ db, env: {} });
-  assert.equal(getKillSwitch(db).active, true);
-  assert.equal(rows(db)[0].exposure_open, 1);
+test("envío interrumpido por reinicio activa el kill switch al arrancar", async () => {
+  const db = (await openDb(":memory:"));
+  (await createExecutor({ db, env: {} }));
+  (await db.run("INSERT INTO execution_attempts (created_at, market_id, event, market, yes_ask, no_ask, sum, threshold, max_stake, mode, status, reason, in_flight, detected_at) VALUES (1,'x','e','m',0.4,0.5,0.9,0.96,5,'live','fallido','envío en curso',1,1)"));
+  (await createExecutor({ db, env: {} }));
+  assert.equal((await getKillSwitch(db)).active, true);
+  assert.equal((await rows(db))[0].exposure_open, 1);
 });

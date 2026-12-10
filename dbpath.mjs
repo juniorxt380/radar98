@@ -1,4 +1,5 @@
-// Ruta de la base SQLite compartida por el servidor y los scripts de mantenimiento.
+// Ruta de la base SQLite LOCAL compartida por el servidor y los scripts de mantenimiento. Solo se usa cuando
+// TURSO_URL no está definida (ver storage.mjs; con TURSO_URL la base es Turso).
 // DATABASE_PATH si está definida; si no, /data/radar98.sqlite cuando /data existe y se puede escribir;
 // si no hay volumen, SQLite EN MEMORIA (":memory:"): se pierde al reiniciar o redesplegar.
 import fs from "node:fs";

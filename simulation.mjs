@@ -1,7 +1,8 @@
 // Simulación de ejecución automática del arbitraje mint/merge de Polymarket.
 //
 // PURO CÁLCULO Y REGISTRO: este módulo NO firma órdenes, NO usa wallets ni llaves y NO hace ninguna petición
-// de red (ni a la CLOB ni a nada). Solo recibe las lecturas que el rastreador ya obtuvo, calcula y escribe en SQLite.
+// de red (ni a la CLOB ni a nada). Solo recibe las lecturas que el rastreador ya obtuvo, calcula y escribe en la
+// base (Turso o SQLite local, interfaz asíncrona de db.mjs). La única red posible es la de la propia base (Turso).
 import { median } from "./gaps.mjs";
 
 // Tasa de comisión (fee rate) = 0.02. La comisión por pata es feeRate * p * (1 - p) * tokens, la misma fórmula
@@ -41,8 +42,8 @@ export function computeTwoSidedStake({ yesAsk, noAsk, budget = DEFAULT_SIM_BUDGE
 
 // ---------- base de datos ----------
 
-export function migrateSimulation(db) {
-  db.exec(`
+export async function migrateSimulation(db) {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS simulation_settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -76,6 +77,7 @@ export function migrateSimulation(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_sim_market ON execution_simulations(market_id, episode_open);
     CREATE INDEX IF NOT EXISTS idx_sim_detected ON execution_simulations(detected_at);
+    CREATE INDEX IF NOT EXISTS idx_sim_episode_open ON execution_simulations(market_id) WHERE episode_open = 1;
   `);
   return db;
 }
@@ -99,22 +101,19 @@ export function normalizeSettings(input, base = DEFAULT_SETTINGS) {
   return { settings: out, errors };
 }
 
-export function getSimulationSettings(db) {
-  const rows = db.prepare("SELECT key, value FROM simulation_settings").all();
+export async function getSimulationSettings(db) {
+  const rows = await db.all("SELECT key, value FROM simulation_settings");
   const raw = {};
   for (const r of rows) { try { raw[r.key] = JSON.parse(r.value); } catch {} }
   return normalizeSettings(raw).settings; // valores corruptos o ausentes vuelven al valor por defecto
 }
 
-export function setSimulationSettings(db, patch) {
-  const { settings, errors } = normalizeSettings(patch, getSimulationSettings(db));
-  if (errors.length) return { ok: false, errors, settings: getSimulationSettings(db) };
-  const up = db.prepare("INSERT INTO simulation_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
-  db.exec("BEGIN");
-  try {
-    for (const [k, v] of Object.entries(settings)) up.run(k, JSON.stringify(v));
-    db.exec("COMMIT");
-  } catch (e) { db.exec("ROLLBACK"); throw e; }
+export async function setSimulationSettings(db, patch) {
+  const current = await getSimulationSettings(db);
+  const { settings, errors } = normalizeSettings(patch, current);
+  if (errors.length) return { ok: false, errors, settings: current };
+  const up = "INSERT INTO simulation_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+  await db.batch(Object.entries(settings).map(([k, v]) => ({ sql: up, args: [k, JSON.stringify(v)] }))); // todo o nada
   return { ok: true, errors: [], settings };
 }
 
@@ -127,36 +126,43 @@ export function setSimulationSettings(db, patch) {
 //
 // readings: [{id, event, question, sum, yesAsk, noAsk}] (las mismas lecturas del rastreador).
 // opts: { readingAt, detectedAt, now (reloj inyectable para pruebas), isTest, settings }
-export function processReadings(db, readings, opts = {}) {
+//
+// Para no hacer una consulta por mercado (caro en Turso), los mercados con episodio abierto se leen una vez por
+// lectura; el resultado es el mismo que consultar mercado por mercado.
+export async function processReadings(db, readings, opts = {}) {
   const now = opts.now ?? Date.now;
-  const settings = opts.settings ?? getSimulationSettings(db);
+  const settings = opts.settings ?? await getSimulationSettings(db);
   const readingAt = opts.readingAt ?? now();
   const detectedAt = opts.detectedAt ?? now();
   const isTest = opts.isTest ? 1 : 0;
   const out = { simulated: [], rearmed: 0, skippedOpen: 0 };
 
-  const isOpen = db.prepare("SELECT 1 FROM execution_simulations WHERE market_id = ? AND episode_open = 1 LIMIT 1");
-  const rearm = db.prepare("UPDATE execution_simulations SET episode_open = 0 WHERE market_id = ? AND episode_open = 1");
-  const insert = db.prepare(`INSERT INTO execution_simulations (market_id, event, market, yes_ask, no_ask, sum, threshold, budget, tokens,
+  const openSet = new Set((await db.all("SELECT DISTINCT market_id FROM execution_simulations WHERE episode_open = 1")).map((r) => r.market_id));
+  const rearmSql = "UPDATE execution_simulations SET episode_open = 0 WHERE market_id = ? AND episode_open = 1";
+  const insertSql = `INSERT INTO execution_simulations (market_id, event, market, yes_ask, no_ask, sum, threshold, budget, tokens,
     stake_yes, stake_no, gross_profit, fee_rate, fee, net_profit, profitable, reading_at, detected_at, calculated_at, simulated_delay_ms, is_test)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  const finish = db.prepare("UPDATE execution_simulations SET sent_at = ?, latency_ms = ? WHERE id = ?");
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+  const finishSql = "UPDATE execution_simulations SET sent_at = ?, latency_ms = ? WHERE id = ?";
 
   for (const r of readings) {
     if (!Number.isFinite(r.sum) || !Number.isFinite(r.yesAsk) || !Number.isFinite(r.noAsk)) continue;
     const id = String(r.id);
-    if (r.sum >= settings.threshold) { out.rearmed += Number(rearm.run(id).changes); continue; }
+    if (r.sum >= settings.threshold) {
+      if (openSet.has(id)) { out.rearmed += Number((await db.run(rearmSql, [id])).changes); openSet.delete(id); }
+      continue;
+    }
     if (!settings.enabled) continue;
-    if (isOpen.get(id)) { out.skippedOpen++; continue; }
+    if (openSet.has(id)) { out.skippedOpen++; continue; }
     // 1) detección: detectedAt. 2) cálculo del stake. 3) timestamp de cálculo. 4) registro del intento. 5) envío simulado.
     const c = computeTwoSidedStake({ yesAsk: r.yesAsk, noAsk: r.noAsk, budget: settings.maxStake });
     const calculatedAt = now();
-    const res = insert.run(id, r.event, r.question, r.yesAsk, r.noAsk, c.sum, settings.threshold, c.budget, c.tokens,
+    const res = await db.run(insertSql, [id, r.event, r.question, r.yesAsk, r.noAsk, c.sum, settings.threshold, c.budget, c.tokens,
       c.stakeYes, c.stakeNo, c.grossProfit, c.feeRate, c.fee, c.netProfit, c.profitable ? 1 : 0,
-      readingAt, detectedAt, calculatedAt, SIMULATED_DELAY_MS, isTest);
+      readingAt, detectedAt, calculatedAt, SIMULATED_DELAY_MS, isTest]);
+    openSet.add(id);
     const sentAt = now(); // "envío simulado": solo marca el momento en que el intento quedó registrado. Sin red.
     const latencyMs = sentAt - detectedAt;
-    finish.run(sentAt, latencyMs, Number(res.lastInsertRowid));
+    await db.run(finishSql, [sentAt, latencyMs, Number(res.lastInsertRowid)]);
     out.simulated.push({ id: Number(res.lastInsertRowid), marketId: id, detectedAt, calculatedAt, sentAt, latencyMs, netProfit: c.netProfit, profitable: c.profitable });
   }
   return out;
@@ -177,13 +183,14 @@ function rowOut(r) {
   };
 }
 
-export function getSimulations(db, limit = LIST_LIMIT) {
-  const rows = db.prepare("SELECT * FROM execution_simulations ORDER BY detected_at DESC, id DESC LIMIT ?").all(limit).map(rowOut);
-  const all = db.prepare("SELECT net_profit, profitable, latency_ms, is_test FROM execution_simulations").all();
+export async function getSimulations(db, limit = LIST_LIMIT) {
+  const rows = (await db.all("SELECT * FROM execution_simulations ORDER BY detected_at DESC, id DESC LIMIT ?", [limit])).map(rowOut);
+  const all = await db.all("SELECT net_profit, profitable, latency_ms, is_test FROM execution_simulations");
+  const settings = await getSimulationSettings(db);
   const lat = all.map((r) => r.latency_ms).filter((x) => x != null);
   const real = all.filter((r) => !r.is_test);
   return {
-    settings: getSimulationSettings(db),
+    settings,
     feeRate: FEE_RATE,
     simulatedDelayMs: SIMULATED_DELAY_MS,
     summary: {

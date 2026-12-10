@@ -24,7 +24,7 @@ type SimRow = {
 type SimData = {
   settings: { enabled: boolean; threshold: number; maxStake: number }; feeRate: number; simulatedDelayMs: number;
   summary: { total: number; testRows: number; profitable: number; notProfitable: number; totalNetProfit: number; avgLatencyMs: number | null; medianLatencyMs: number | null; maxLatencyMs: number | null };
-  rows: SimRow[]; storage?: { mode: "file" | "memory"; path: string };
+  rows: SimRow[]; storage?: { mode: "turso" | "file" | "memory"; path: string | null; url?: string | null; fallbackReason?: string | null };
 };
 type ExecRow = {
   id: number; createdAt: number; marketId: string; event: string; market: string; sum: number; tokens: number | null;
@@ -227,7 +227,8 @@ function Historial() {
           <p className="muted note">
             Solo cálculo y registro: no firma órdenes, no usa wallets y no llama a la CLOB.
             {sim ? <> Estado: <b>{sim.settings.enabled ? "activada" : "desactivada"}</b> (se cambia en Ajustes, en la pestaña Radar) · umbral &lt; {sim.settings.threshold.toFixed(2)} · presupuesto {money(sim.settings.maxStake)} USDC · comisión {sim.feeRate} (tasa).</> : " Cargando…"}
-            {sim?.storage?.mode === "memory" && <> <b>Sin volumen: se guarda en memoria y se pierde al reiniciar.</b></>}
+            {sim?.storage?.mode === "turso" && <> Base: Turso (persistente).</>}
+            {sim?.storage?.mode === "memory" && <> <b>{sim.storage.fallbackReason ? "Turso no respondió al arrancar" : "Sin Turso ni volumen"}: se guarda en memoria y se pierde al reiniciar.</b></>}
           </p>
           {sim && sim.summary.total > 0 && (
             <p className="muted note">

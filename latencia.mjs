@@ -1,8 +1,12 @@
-// Genera LATENCIA.md con el análisis de latencia calculado a partir de la base SQLite real.
-// Uso: node latencia.mjs [ruta.sqlite] [salida.md]   (por defecto DATABASE_PATH o /data/radar98.sqlite)
+// Genera LATENCIA.md con el análisis de latencia calculado a partir de la base real.
+// Uso: node latencia.mjs [ruta.sqlite] [salida.md]
+//   - con ruta.sqlite: lee ese archivo SQLite local.
+//   - sin ruta: usa la misma base que el servidor (storage.mjs): Turso si TURSO_URL está definida
+//     (con TURSO_AUTH_TOKEN), si no DATABASE_PATH o /data/radar98.sqlite. Si queda en memoria, avisa y sale.
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { openDb, getHistory, bogotaIso, CONCLUSION_RULE, DEFAULT_TRACK_INTERVAL_MS } from "./gaps.mjs";
+import { openStorage } from "./storage.mjs";
 
 const f1 = (x) => (x == null ? "—" : x.toFixed(1));
 
@@ -48,11 +52,17 @@ export function renderLatencia(h, { source = "", intervalMs = DEFAULT_TRACK_INTE
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === fs.realpathSync(process.argv[1])) {
-  const dbPath = process.argv[2] || process.env.DATABASE_PATH || "/data/radar98.sqlite";
   const out = process.argv[3] || "LATENCIA.md";
   const intervalMs = Number(process.env.TRACK_INTERVAL_MS) || DEFAULT_TRACK_INTERVAL_MS;
-  const db = openDb(dbPath);
-  const md = renderLatencia(getHistory(db, Date.now(), 1000, { intervalMs }), { source: process.env.LATENCIA_SOURCE || dbPath, intervalMs, observation: process.env.LATENCIA_OBS || null });
+  let db, source;
+  if (process.argv[2]) { db = await openDb(process.argv[2]); source = process.argv[2]; }
+  else {
+    const o = await openStorage();
+    if (!o.storage.persistent) { console.error("No hay base persistente (TURSO_URL, DATABASE_PATH o /data): nada que analizar."); await o.db.close(); process.exit(1); }
+    db = o.db; source = o.storage.mode === "turso" ? `Turso ${o.storage.url}` : o.storage.path;
+  }
+  const md = renderLatencia(await getHistory(db, Date.now(), 1000, { intervalMs }), { source: process.env.LATENCIA_SOURCE || source, intervalMs, observation: process.env.LATENCIA_OBS || null });
   fs.writeFileSync(out, md);
+  await db.close();
   console.log(`Escrito ${out}`);
 }

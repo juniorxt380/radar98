@@ -1,8 +1,7 @@
-// Historial de huecos de arbitraje: detección en servidor + SQLite (node:sqlite).
+// Historial de huecos de arbitraje: detección en servidor + SQLite (Turso con @libsql/client, o node:sqlite).
 // Un hueco abre con la primera lectura con suma de asks < 1.00 y cierra con la primera lectura >= 1.00.
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+// Todas las funciones que tocan la base son asíncronas y usan la interfaz de db.mjs (sirve para los dos motores).
+import { openSqlite } from "./db.mjs";
 
 export const GAP_THRESHOLD = 1.0;
 export const DEFAULT_TRACK_INTERVAL_MS = 2000;
@@ -28,8 +27,8 @@ const EXTRA_COLUMNS = [
   ["close_sum", "REAL"],               // suma de la lectura que cerró el hueco
 ];
 
-export function migrate(db) {
-  db.exec(`
+export async function migrate(db) {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS gap_history (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       market_id TEXT NOT NULL,
@@ -43,12 +42,14 @@ export function migrate(db) {
       duration_seconds INTEGER
     );
     CREATE INDEX IF NOT EXISTS idx_gap_open ON gap_history(market_id, closed_at);
+    -- Huecos abiertos: el rastreador los lee en una sola consulta por lectura (evita recorrer toda la tabla en Turso).
+    CREATE INDEX IF NOT EXISTS idx_gap_unclosed ON gap_history(market_id) WHERE closed_at IS NULL;
   `);
-  const have = new Set(db.prepare("PRAGMA table_info(gap_history)").all().map((c) => c.name));
-  for (const [name, type] of EXTRA_COLUMNS) if (!have.has(name)) db.exec(`ALTER TABLE gap_history ADD COLUMN ${name} ${type}`);
+  const have = new Set((await db.all("PRAGMA table_info(gap_history)")).map((c) => c.name));
+  for (const [name, type] of EXTRA_COLUMNS) if (!have.has(name)) await db.exec(`ALTER TABLE gap_history ADD COLUMN ${name} ${type}`);
   // Filas viejas cerradas: duración en ms desde los timestamps guardados.
-  db.exec("UPDATE gap_history SET duration_ms = closed_at - opened_at WHERE duration_ms IS NULL AND closed_at IS NOT NULL");
-  db.exec(`
+  await db.exec("UPDATE gap_history SET duration_ms = closed_at - opened_at WHERE duration_ms IS NULL AND closed_at IS NOT NULL");
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS gap_samples (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       gap_id INTEGER NOT NULL REFERENCES gap_history(id),
@@ -63,51 +64,59 @@ export function migrate(db) {
   return db;
 }
 
-export function openDb(file) {
-  if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
-  const db = new DatabaseSync(file);
-  return migrate(db);
+// Abre un archivo SQLite local (o ":memory:") con node:sqlite y migra el historial. Para Turso usar storage.mjs.
+export async function openDb(file = ":memory:") {
+  return migrate(openSqlite(file));
 }
 
 // Aplica la máquina de estados a una lista de lecturas {id, event, question, sum, yesAsk?, noAsk?}.
 // now = instante de la lectura (ms, antes de pedir la CLOB). meta.receivedAt = respuesta recibida (ms).
 // meta.prevAt = lectura anterior exitosa (ms). Los mercados que no aparecen conservan su hueco abierto.
-export function applyReadings(db, readings, now = Date.now(), meta = {}) {
+//
+// Una consulta para los huecos abiertos + UN lote de escritura atómico (todo o nada) por lectura. Así una lectura
+// de ~100 mercados cuesta 1–2 viajes a Turso en vez de uno por mercado. La lógica es la misma que antes.
+export async function applyReadings(db, readings, now = Date.now(), meta = {}) {
   const receivedAt = meta.receivedAt ?? now;
   const prevAt = meta.prevAt ?? null;
   const intervalMs = meta.intervalMs ?? null;
-  const findOpen = db.prepare("SELECT id, min_sum, opened_at FROM gap_history WHERE market_id = ? AND closed_at IS NULL ORDER BY id DESC LIMIT 1");
-  const insert = db.prepare(`INSERT INTO gap_history (market_id, event, market, sum, margin, min_sum, opened_at, opened_received_at,
-    last_seen_at, last_seen_sum, prev_sample_at, sample_interval_ms, samples) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
-  const seen = db.prepare("UPDATE gap_history SET min_sum = MIN(min_sum, ?), last_seen_at = ?, last_seen_sum = ?, samples = COALESCE(samples, 0) + 1 WHERE id = ?");
-  const close = db.prepare("UPDATE gap_history SET closed_at = ?, closed_received_at = ?, duration_ms = ?, duration_seconds = ?, close_sum = ? WHERE id = ?");
-  const sample = db.prepare("INSERT INTO gap_samples (gap_id, at, received_at, sum, yes_ask, no_ask) VALUES (?, ?, ?, ?, ?, ?)");
+  const openRows = await db.all("SELECT id, market_id, min_sum, opened_at FROM gap_history WHERE closed_at IS NULL ORDER BY id DESC");
+  const openByMarket = new Map();
+  for (const o of openRows) if (!openByMarket.has(o.market_id)) openByMarket.set(o.market_id, { id: o.id, min_sum: o.min_sum, opened_at: o.opened_at });
+  // Referencia al hueco abierto: por id si ya existe; si se abrió en este mismo lote, por subconsulta.
+  const ref = (open, marketId) => (open.id != null
+    ? { sql: "?", args: [open.id] }
+    : { sql: "(SELECT id FROM gap_history WHERE market_id = ? AND closed_at IS NULL ORDER BY id DESC LIMIT 1)", args: [marketId] });
+  const stmts = [];
   const stats = { opened: 0, updated: 0, closed: 0 };
-  db.exec("BEGIN");
-  try {
-    for (const r of readings) {
-      const open = findOpen.get(String(r.id));
-      const below = r.sum < GAP_THRESHOLD;
-      if (!open && below) {
-        const res = insert.run(String(r.id), r.event, r.question, r.sum, (1 - r.sum) * 100, r.sum, now, receivedAt, now, r.sum, prevAt, intervalMs);
-        sample.run(Number(res.lastInsertRowid), now, receivedAt, r.sum, r.yesAsk ?? null, r.noAsk ?? null);
-        stats.opened++;
-      } else if (open && below) {
-        if (r.sum < open.min_sum) stats.updated++;
-        seen.run(r.sum, now, r.sum, open.id);
-        sample.run(open.id, now, receivedAt, r.sum, r.yesAsk ?? null, r.noAsk ?? null);
-      } else if (open && !below) {
-        const ms = Math.max(0, now - Number(open.opened_at));
-        close.run(now, receivedAt, ms, Math.floor(ms / 1000), r.sum, open.id);
-        sample.run(open.id, now, receivedAt, r.sum, r.yesAsk ?? null, r.noAsk ?? null);
-        stats.closed++;
-      }
+  for (const r of readings) {
+    const marketId = String(r.id);
+    const open = openByMarket.get(marketId);
+    const below = r.sum < GAP_THRESHOLD;
+    const sampleArgs = [now, receivedAt, r.sum, r.yesAsk ?? null, r.noAsk ?? null];
+    if (!open && below) {
+      stmts.push({ sql: `INSERT INTO gap_history (market_id, event, market, sum, margin, min_sum, opened_at, opened_received_at,
+        last_seen_at, last_seen_sum, prev_sample_at, sample_interval_ms, samples) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        args: [marketId, r.event, r.question, r.sum, (1 - r.sum) * 100, r.sum, now, receivedAt, now, r.sum, prevAt, intervalMs] });
+      stmts.push({ sql: "INSERT INTO gap_samples (gap_id, at, received_at, sum, yes_ask, no_ask) VALUES (last_insert_rowid(), ?, ?, ?, ?, ?)", args: sampleArgs });
+      openByMarket.set(marketId, { id: null, min_sum: r.sum, opened_at: now });
+      stats.opened++;
+    } else if (open && below) {
+      if (r.sum < open.min_sum) stats.updated++;
+      const g = ref(open, marketId);
+      stmts.push({ sql: `UPDATE gap_history SET min_sum = MIN(min_sum, ?), last_seen_at = ?, last_seen_sum = ?, samples = COALESCE(samples, 0) + 1 WHERE id = ${g.sql}`, args: [r.sum, now, r.sum, ...g.args] });
+      stmts.push({ sql: `INSERT INTO gap_samples (gap_id, at, received_at, sum, yes_ask, no_ask) VALUES (${g.sql}, ?, ?, ?, ?, ?)`, args: [...g.args, ...sampleArgs] });
+      open.min_sum = Math.min(open.min_sum, r.sum);
+    } else if (open && !below) {
+      const ms = Math.max(0, now - Number(open.opened_at));
+      const g = ref(open, marketId);
+      // La muestra va antes del UPDATE: la subconsulta solo encuentra huecos con closed_at IS NULL.
+      stmts.push({ sql: `INSERT INTO gap_samples (gap_id, at, received_at, sum, yes_ask, no_ask) VALUES (${g.sql}, ?, ?, ?, ?, ?)`, args: [...g.args, ...sampleArgs] });
+      stmts.push({ sql: `UPDATE gap_history SET closed_at = ?, closed_received_at = ?, duration_ms = ?, duration_seconds = ?, close_sum = ? WHERE id = ${g.sql}`, args: [now, receivedAt, ms, Math.floor(ms / 1000), r.sum, ...g.args] });
+      openByMarket.delete(marketId);
+      stats.closed++;
     }
-    db.exec("COMMIT");
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
   }
+  if (stmts.length) await db.batch(stmts);
   return stats;
 }
 
@@ -200,18 +209,18 @@ function rowOut(r, now) {
 }
 
 // Filas + resumen + análisis de latencia.
-export function getHistory(db, now = Date.now(), limit = 1000, opts = {}) {
+export async function getHistory(db, now = Date.now(), limit = 1000, opts = {}) {
   const intervalMs = opts.intervalMs ?? null;
-  const rows = db.prepare("SELECT * FROM gap_history ORDER BY opened_at DESC LIMIT ?").all(limit).map((r) => rowOut(r, now));
-  const total = db.prepare("SELECT COUNT(*) AS n FROM gap_history").get().n;
-  const top = db.prepare("SELECT market_id, market, event, COUNT(*) AS n FROM gap_history GROUP BY market_id ORDER BY n DESC, MAX(opened_at) DESC LIMIT 1").get();
+  const rows = (await db.all("SELECT * FROM gap_history ORDER BY opened_at DESC LIMIT ?", [limit])).map((r) => rowOut(r, now));
+  const total = (await db.get("SELECT COUNT(*) AS n FROM gap_history")).n;
+  const top = await db.get("SELECT market_id, market, event, COUNT(*) AS n FROM gap_history GROUP BY market_id ORDER BY n DESC, MAX(opened_at) DESC LIMIT 1");
   const durs = rows.map((r) => r.durationSeconds);
   // Análisis sobre todas las filas (no solo las 1000 mostradas).
-  const all = db.prepare("SELECT opened_at, closed_at, duration_ms FROM gap_history").all().map((r) => ({
+  const all = (await db.all("SELECT opened_at, closed_at, duration_ms FROM gap_history")).map((r) => ({
     openedAt: r.opened_at, open: r.closed_at == null, durationMs: r.duration_ms ?? (r.closed_at != null ? r.closed_at - r.opened_at : null),
   }));
   const closedSeconds = all.filter((g) => !g.open).map((g) => g.durationMs / 1000);
-  const firstRaw = db.prepare("SELECT * FROM gap_history ORDER BY opened_at ASC, id ASC LIMIT 1").get();
+  const firstRaw = await db.get("SELECT * FROM gap_history ORDER BY opened_at ASC, id ASC LIMIT 1");
   const first = firstRaw ? rowOut(firstRaw, now) : null;
   return {
     summary: {
@@ -253,11 +262,13 @@ export function startTracker(db, { getMarkets, intervalMs = DEFAULT_TRACK_INTERV
       // getMarkets() devuelve mercados con asks reales de la CLOB: {markets: [{id, event, question, sum, ...}], receivedAt?}
       const res = await getMarkets();
       const receivedAt = res.receivedAt ?? Date.now();
-      const s = applyReadings(db, res.markets, at, { receivedAt, prevAt, intervalMs });
+      const s = await applyReadings(db, res.markets, at, { receivedAt, prevAt, intervalMs });
       prevAt = at;
       failures = 0;
       state.ticks++; state.lastTickAt = at; state.lastError = null;
-      onTick?.(res, at, receivedAt);
+      // onTick (simulación + ejecutor) se espera para que dos lecturas nunca escriban a la vez; sus errores no
+      // cuentan como fallo del rastreador.
+      try { await onTick?.(res, at, receivedAt); } catch (e) { log.error("[historial] onTick falló:", e.message || e); }
       if (s.opened || s.closed) log.log(`[historial] ${new Date(at).toISOString()} ${res.markets.length} mercados · abiertos ${s.opened} · cerrados ${s.closed}`);
     } catch (e) {
       failures++;

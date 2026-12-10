@@ -3,11 +3,11 @@ import https from "node:https";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { openDb, getHistory, startTracker, DEFAULT_TRACK_INTERVAL_MS } from "./gaps.mjs";
+import { getHistory, startTracker, DEFAULT_TRACK_INTERVAL_MS } from "./gaps.mjs";
 import { getPricedMarketsCached, createFreshReader, setLatestReading } from "./clob.mjs";
-import { migrateSimulation, processReadings, getSimulations, getSimulationSettings, setSimulationSettings } from "./simulation.mjs";
+import { processReadings, getSimulations, getSimulationSettings, setSimulationSettings } from "./simulation.mjs";
 import { createExecutor } from "./executor.mjs";
-import { resolveDbPath } from "./dbpath.mjs";
+import { openStorage, publicStorage } from "./storage.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, "dist");
@@ -20,20 +20,23 @@ const trackIntervalMs = Math.max(500, Number.isFinite(envInterval) && envInterva
 const envGammaTtl = Number(process.env.GAMMA_TTL_MS);
 const gammaTtlMs = Number.isFinite(envGammaTtl) && envGammaTtl > 0 ? envGammaTtl : 60000;
 
-// Ruta de la base (ver dbpath.mjs): DATABASE_PATH, o /data/radar98.sqlite si hay volumen, o memoria.
-const dbInfo = resolveDbPath();
-const dbPath = dbInfo.path;
-const db = migrateSimulation(openDb(dbPath));
-const storage = { path: dbPath, mode: dbPath === ":memory:" ? "memory" : "file", source: dbInfo.source, persistent: dbPath !== ":memory:" };
+// Base (ver storage.mjs): TURSO_URL + TURSO_AUTH_TOKEN → Turso; si Turso no responde al arrancar → SQLite EN MEMORIA
+// con log claro; sin TURSO_URL → DATABASE_PATH, /data/radar98.sqlite si hay volumen, o memoria. El esquema completo se
+// crea/migra al arrancar.
+const opened = await openStorage();
+const db = opened.db;
+const storageState = opened.storage;
+// Objeto que devuelve la API (sin token ni URL completa); se recalcula en cada respuesta por el estado de salud.
+const storageView = () => publicStorage(storageState);
 // Ejecutor (modo de prueba): apagado por defecto. Solo publica órdenes con LIVE_EXECUTION=1 y credenciales en
 // variables de entorno; si no, registra intentos "dry-run" o "bloqueado" sin red. Ver executor.mjs y README.
-const executor = createExecutor({ db });
+const executor = await createExecutor({ db });
 {
   const pc = executor.publicConfig();
   console.log(`Ejecutor: ${pc.mode} · umbral < ${pc.threshold} · tope ${pc.maxStakeUsd} USD/operación · pérdida máx. ${pc.maxLossUsd} USD` +
     (pc.missingCredentials.length ? ` · faltan: ${pc.missingCredentials.join(", ")}` : " · credenciales presentes (valores no se muestran)"));
 }
-console.log(`SQLite: ${dbPath === ":memory:" ? "EN MEMORIA (sin volumen: se pierde al reiniciar)" : dbPath} [${dbInfo.source}]`);
+console.log(storageState.mode === "turso" ? `Base: Turso ${storageState.url}` : `SQLite: ${storageState.path === ":memory:" ? "EN MEMORIA (se pierde al reiniciar)" : storageState.path} [${storageState.source}]`);
 
 const mime = {
   ".html": "text/html; charset=utf-8",
@@ -103,32 +106,34 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (url === "/api/history" || url.startsWith("/api/history?")) {
-    try {
-      send(res, 200, JSON.stringify({ ...getHistory(db, Date.now(), 1000, { intervalMs: trackIntervalMs }), tracker: trackerInfo() }), { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-    } catch (err) {
-      send(res, 500, JSON.stringify({ error: "history_failed", detail: String(err.message || err) }), { "Content-Type": "application/json; charset=utf-8" });
-    }
+    getHistory(db, Date.now(), 1000, { intervalMs: trackIntervalMs })
+      .then((h) => send(res, 200, JSON.stringify({ ...h, tracker: trackerInfo(), storage: storageView() }), { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }))
+      .catch((err) => send(res, 500, JSON.stringify({ error: "history_failed", detail: String(err.message || err), storage: storageView() }), { "Content-Type": "application/json; charset=utf-8" }));
     return;
   }
   if (url === "/api/simulations" || url.startsWith("/api/simulations?")) {
-    try {
-      send(res, 200, JSON.stringify({ ...getSimulations(db), storage }), { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-    } catch (err) {
-      send(res, 500, JSON.stringify({ error: "simulations_failed", detail: String(err.message || err) }), { "Content-Type": "application/json; charset=utf-8" });
-    }
+    getSimulations(db)
+      .then((v) => send(res, 200, JSON.stringify({ ...v, storage: storageView() }), { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" }))
+      .catch((err) => send(res, 500, JSON.stringify({ error: "simulations_failed", detail: String(err.message || err), storage: storageView() }), { "Content-Type": "application/json; charset=utf-8" }));
     return;
   }
   if (url === "/api/executor" || url.startsWith("/api/executor?")) {
     // Solo lectura: estado del ejecutor, kill switch e intentos. No hay ningún endpoint para activarlo.
     const json = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
     if (req.method !== "GET") { send(res, 405, JSON.stringify({ error: "method_not_allowed" }), { ...json, Allow: "GET" }); return; }
-    try { send(res, 200, JSON.stringify({ ...executor.view(), storage }), json); }
-    catch (err) { send(res, 500, JSON.stringify({ error: "executor_failed", detail: String(err.message || err) }), json); }
+    executor.view()
+      .then((v) => send(res, 200, JSON.stringify({ ...v, storage: storageView() }), json))
+      .catch((err) => send(res, 500, JSON.stringify({ error: "executor_failed", detail: String(err.message || err), storage: storageView() }), json));
     return;
   }
   if (url === "/api/simulation-settings" || url.startsWith("/api/simulation-settings?")) {
     const json = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
-    if (req.method === "GET") { send(res, 200, JSON.stringify({ settings: getSimulationSettings(db), storage }), json); return; }
+    if (req.method === "GET") {
+      getSimulationSettings(db)
+        .then((settings) => send(res, 200, JSON.stringify({ settings, storage: storageView() }), json))
+        .catch((err) => send(res, 500, JSON.stringify({ error: "settings_failed", detail: String(err.message || err) }), json));
+      return;
+    }
     if (req.method === "POST") {
       // Solo application/json (un formulario cruzado de otro sitio no puede enviarlo sin preflight CORS).
       if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) { send(res, 415, JSON.stringify({ error: "content_type", detail: "usa application/json" }), json); return; }
@@ -139,12 +144,9 @@ const server = http.createServer((req, res) => {
         let body;
         try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { send(res, 400, JSON.stringify({ error: "bad_json" }), json); return; }
         if (!body || typeof body !== "object" || Array.isArray(body)) { send(res, 400, JSON.stringify({ error: "bad_body" }), json); return; }
-        try {
-          const r = setSimulationSettings(db, body);
-          send(res, r.ok ? 200 : 400, JSON.stringify(r.ok ? { settings: r.settings, storage } : { error: "invalid", details: r.errors, settings: r.settings }), json);
-        } catch (err) {
-          send(res, 500, JSON.stringify({ error: "settings_failed", detail: String(err.message || err) }), json);
-        }
+        setSimulationSettings(db, body)
+          .then((r) => send(res, r.ok ? 200 : 400, JSON.stringify(r.ok ? { settings: r.settings, storage: storageView() } : { error: "invalid", details: r.errors, settings: r.settings }), json))
+          .catch((err) => send(res, 500, JSON.stringify({ error: "settings_failed", detail: String(err.message || err) }), json));
       });
       return;
     }
@@ -176,10 +178,11 @@ const server = http.createServer((req, res) => {
 // con /api/markets, así el navegador no genera peticiones extra.
 const trackerEnabled = process.env.DISABLE_TRACKER !== "1";
 const stopTracker = trackerEnabled
-  ? startTracker(db, { getMarkets: createFreshReader({ gammaHost, clobHost, gammaTtlMs }), intervalMs: trackIntervalMs, onTick: (v, at, receivedAt) => {
+  ? startTracker(db, { getMarkets: createFreshReader({ gammaHost, clobHost, gammaTtlMs }), intervalMs: trackIntervalMs, onTick: async (v, at, receivedAt) => {
       setLatestReading(v);
-      // Simulación de ejecución: solo cálculo y registro sobre la lectura ya obtenida (sin red, sin órdenes).
-      try { processReadings(db, v.markets, { readingAt: at, detectedAt: receivedAt }); } catch (e) { console.error("[simulación] falló:", e.message || e); }
+      // Simulación de ejecución: solo cálculo y registro sobre la lectura ya obtenida (sin órdenes). Se espera antes de
+      // la siguiente lectura para que no haya dos simulaciones a la vez.
+      try { await processReadings(db, v.markets, { readingAt: at, detectedAt: receivedAt }); } catch (e) { console.error("[simulación] falló:", e.message || e); }
       // Ejecutor: dry-run por defecto; asíncrono y sin solaparse (si sigue ocupado, se salta esta lectura).
       executor.processReadings(v.markets, { readingAt: at, detectedAt: receivedAt }).catch((e) => console.error("[ejecutor] falló:", e.message || e));
     } })
@@ -197,8 +200,7 @@ server.listen(port, "0.0.0.0", () => {
 function shutdown() {
   stopTracker();
   server.close();
-  try { db.close(); } catch {}
-  process.exit(0);
+  Promise.resolve(db.close()).catch(() => {}).finally(() => process.exit(0));
 }
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

@@ -8,10 +8,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "node --disable-warning=ExperimentalWarning server.mjs",
-    "test": "node --test test/gaps.test.mjs test/simulation.test.mjs test/executor.test.mjs",
+    "test": "node --test --test-concurrency=1 test/gaps.test.mjs test/simulation.test.mjs test/executor.test.mjs test/storage.test.mjs",
     "executor:status": "node --disable-warning=ExperimentalWarning scripts/executor-reset.mjs"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "@tanstack/react-router": "^1.95.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

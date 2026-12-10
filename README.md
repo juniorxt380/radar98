@@ -72,7 +72,7 @@ Los huecos abiertos salen en verde con su tiempo transcurrido hasta ahora; el pr
   - `not_met`: hay datos suficientes y no se cumple el criterio.
 - **Resolución**: cada duración tiene una incertidumbre de aproximadamente un intervalo de muestreo (~2 s por defecto), porque la apertura y el cierre reales ocurren entre dos lecturas. Un hueco que abre y cierra entre dos lecturas no se ve. Las filas guardadas con la versión anterior (muestreo de 30 s y caché de 10 s) no sirven para medir huecos de menos de 30 s.
 
-**Estado actual: pendiente.** En una observación de 12 minutos con lecturas cada 2 s (10 de diciembre de 2026, ver `LATENCIA.md`) no apareció ningún hueco real: la suma mínima de asks fue 1.001. Para regenerar el informe con la base de producción: `node latencia.mjs /data/radar98.sqlite LATENCIA.md`.
+**Estado actual: pendiente.** En una observación de 12 minutos con lecturas cada 2 s (10 de diciembre de 2026, ver `LATENCIA.md`) no apareció ningún hueco real: la suma mínima de asks fue 1.001. Para regenerar el informe con la base de producción: `node latencia.mjs "" LATENCIA.md` con `TURSO_URL` y `TURSO_AUTH_TOKEN` definidas (o `node latencia.mjs /data/radar98.sqlite LATENCIA.md` con volumen).
 
 ### API
 
@@ -100,26 +100,47 @@ Los huecos abiertos salen en verde con su tiempo transcurrido hasta ahora; el pr
 
 Las horas van en milisegundos desde 1970 (UTC); los campos `*Iso` están en hora de Bogotá (−05:00). `durationSeconds` ahora tiene decimales (precisión de ms). `firstGap` es la fila más antigua (mismo formato que `rows`).
 
-### Base de datos
+### Base de datos (Turso, con fallback)
 
-- Ruta de la base, en este orden:
-  1. `DATABASE_PATH`, si está definida;
-  2. `/data/radar98.sqlite`, si `/data` existe y se puede escribir (el volumen de Railway);
-  3. **si no hay volumen: SQLite en memoria (`:memory:`) para todo el proceso.** Esto cambia el comportamiento anterior, que guardaba `data/radar98.sqlite` junto al servidor. Ahora, sin volumen ni `DATABASE_PATH`, **el historial de huecos, las simulaciones y los ajustes de simulación se pierden al reiniciar o redesplegar**. El servidor lo avisa en el log al arrancar y la vista Historial lo indica. Para desarrollo local con archivo: `DATABASE_PATH=data/radar98.sqlite npm start`.
-- Tabla `gap_history`: `id`, `market_id`, `event`, `market`, `sum`, `margin`, `min_sum`, `opened_at`, `closed_at`, `duration_seconds`, y desde esta versión `duration_ms`, `opened_received_at`, `closed_received_at`, `last_seen_at`, `last_seen_sum`, `prev_sample_at`, `sample_interval_ms`, `samples`, `close_sum`. Al arrancar, una base vieja se migra con `ALTER TABLE ADD COLUMN` sin perder filas (y `duration_ms` se rellena con `closed_at − opened_at`).
+El servidor elige la base al arrancar (`storage.mjs`), en este orden:
+
+1. **`TURSO_URL` definida → Turso** (SQLite en la nube) con el cliente `@libsql/client` y el token `TURSO_AUTH_TOKEN`. Es la opción para Railway sin volumen: el historial, las simulaciones, los ajustes y los intentos del ejecutor sobreviven a reinicios y redespliegues. Log: `Almacenamiento: TURSO libsql://… (persistente; esquema creado/migrado al arrancar)`.
+2. **Turso no responde al arrancar** (red caída, URL mal escrita, token inválido o vencido, o la migración falla; tiempo máximo `TURSO_TIMEOUT_MS`, por defecto 8000 ms) → **SQLite EN MEMORIA**, con este log y el motivo (nunca el token):
+   `Turso no responde: usando SQLite EN MEMORIA, los datos se pierden al reiniciar (destino libsql://…; motivo: …)`.
+   La app sigue funcionando, pero **todo lo de esa ejecución se pierde al reiniciar**. No cae al archivo local a propósito, para que el fallo se note. La API (`storage.mode = "memory"`, `storage.fallbackReason`) y la vista Historial lo indican. Se vuelve a intentar Turso en el siguiente arranque (reinicia el servicio cuando Turso vuelva).
+3. **`TURSO_URL` no definida** → comportamiento anterior (`dbpath.mjs`): `DATABASE_PATH`; si no, `/data/radar98.sqlite` si hay volumen; si no, SQLite en memoria. El log dice `TURSO_URL no definida → …`.
+
+**Si Turso se cae después de arrancar** no se cambia de motor en caliente (no se replica a memoria). Cada operación que falla queda en el log como `[almacenamiento] Turso: la operación falló y NO se guardó (motivo)` (como máximo una línea cada 30 s, con el conteo de las omitidas), se cuenta en `storage.health` (`failures`, `lastError`, `lastErrorAt`, `lastOkAt`) de `/api/history`, `/api/simulations` y `/api/executor`, y el error llega a quien llamó: el rastreador registra `[historial] escaneo falló: Turso: …` y reintenta con backoff; las rutas de la API responden 500. Las lecturas de la CLOB de ese rato **no se guardan**, así que un hueco que abra y cierre mientras Turso está caído no queda en el historial. Cuando Turso vuelve, el log dice `Turso responde otra vez`. El ejecutor falla cerrado: sin poder leer el kill switch ni registrar el intento no envía nada, y si la base falla justo después de publicar órdenes (modo live) activa un freno en memoria que bloquea todos los intentos siguientes hasta reiniciar y revisar.
+
+**Esquema.** Al arrancar se crean o migran **todas** las tablas con `CREATE TABLE IF NOT EXISTS` y `ALTER TABLE ADD COLUMN`, contra la base que indiquen las variables (también una base de Turso vacía): no hay que correr SQL a mano.
+
+- Tabla `gap_history`: `id`, `market_id`, `event`, `market`, `sum`, `margin`, `min_sum`, `opened_at`, `closed_at`, `duration_seconds`, `duration_ms`, `opened_received_at`, `closed_received_at`, `last_seen_at`, `last_seen_sum`, `prev_sample_at`, `sample_interval_ms`, `samples`, `close_sum`. Una base vieja se migra sin perder filas (y `duration_ms` se rellena con `closed_at − opened_at`).
 - Tabla `gap_samples`: `gap_id`, `at`, `received_at`, `sum`, `yes_ask`, `no_ask` (una fila por lectura dentro de cada hueco).
-- Tabla `execution_simulations` y tabla `simulation_settings` (ver Simulación de ejecución), en la misma base.
-- Tabla `execution_attempts` y tabla `executor_state` (ver Ejecución real), en la misma base.
-- Con archivo (volumen), todo se conserva entre reinicios.
+- Tablas `execution_simulations` y `simulation_settings` (ver Simulación de ejecución).
+- Tablas `execution_attempts` y `executor_state` (ver Ejecución real).
+- Índices parciales para los huecos y episodios abiertos: cada lectura del rastreador (cada 2 s) hace una consulta de huecos abiertos y, solo si hay cambios, un lote de escritura atómico. No hay una consulta por mercado, así que Turso no recorre tablas enteras en cada lectura. Sí lo hacen `/api/history` y `/api/simulations` (resúmenes sobre todas las filas) cada vez que se abren o refrescan: tenlo en cuenta con los límites de lecturas de filas de tu plan de Turso.
 
-**Importante en Railway:** el disco del servicio se borra en cada redeploy. Para que el historial sobreviva:
+**Latencia de la simulación con Turso.** El "envío simulado" se marca después de registrar el intento en la base (igual que antes). Con Turso ese registro viaja por la red, así que `latency_ms` incluye el viaje de ida y vuelta a Turso (decenas de ms según la región), no solo el cálculo.
 
-1. En el servicio, agrega un **Volume** con mount path `/data`.
-2. Agrega la variable `DATABASE_PATH=/data/radar98.sqlite`.
+#### Crear la base en Turso y conectarla en Railway
 
-Sin volumen, el historial empieza vacío después de cada deploy.
+El repo **no** trae ninguna URL ni token. Pasos generales (CLI de Turso; también se puede hacer desde el panel web de Turso):
 
-El repo no crea el volumen: `railway.json` no puede declarar volúmenes (Railway no lo soporta en Config as Code). Hay que crearlo en el panel o con `railway volume add --mount-path /data`.
+1. Crea una cuenta en Turso (plan gratuito) e instala la CLI: `turso auth signup` / `turso auth login`.
+2. Crea la base, idealmente en una región cercana a la de Railway: `turso db create radar98`.
+3. Copia la URL: `turso db show radar98 --url` (tiene la forma `libsql://<base>-<organización>.turso.io`).
+4. Crea un token de la base: `turso db tokens create radar98`.
+5. En Railway → servicio radar98 → **Variables**, crea:
+   - `TURSO_URL` = la URL del paso 3;
+   - `TURSO_AUTH_TOKEN` = el token del paso 4 (es un secreto: solo en Railway, nunca en el repo ni en `.env` versionado).
+   - Opcional: `TURSO_TIMEOUT_MS` (por defecto 8000).
+6. Railway redespliega al guardar las variables. En los deploy logs debe salir `Almacenamiento: TURSO libsql://…`. Si sale `Turso no responde: …`, revisa el motivo, la URL y el token.
+
+No hace falta crear tablas: el servidor crea el esquema al arrancar. Con Turso ya no hace falta el volumen `/data` ni `DATABASE_PATH`.
+
+Desarrollo local sin Turso: `DATABASE_PATH=data/radar98.sqlite npm start` (archivo) o sin variables (memoria). También funciona `TURSO_URL=file:data/turso-local.db` (mismo cliente libsql sobre un archivo local, sin la nube) o un `sqld` local (`TURSO_URL=http://127.0.0.1:8080`).
+
+**Alternativa sin Turso:** volumen de Railway en `/data` + `DATABASE_PATH=/data/radar98.sqlite` (sin `TURSO_URL`). El repo no crea el volumen: `railway.json` no puede declarar volúmenes. Hay que crearlo en el panel o con `railway volume add --mount-path /data`.
 
 `DISABLE_TRACKER=1` apaga el escaneo del servidor (útil solo para pruebas). `TRACK_INTERVAL_MS` (por defecto 2000) y `GAMMA_TTL_MS` (por defecto 60000) ajustan el rastreador.
 
@@ -127,7 +148,7 @@ El repo no crea el volumen: `railway.json` no puede declarar volúmenes (Railway
 
 Módulo `simulation.mjs`. **No firma órdenes, no usa wallets ni llaves y no hace peticiones de red**: corre en el servidor sobre las lecturas de la CLOB que el rastreador ya obtiene cada 2 s y solo calcula y escribe en SQLite. No es la ejecución real: esa es el módulo aparte `executor.mjs` (ver **Ejecución real (modo de prueba)**).
 
-**Por defecto está DESACTIVADA.** Se activa en **Ajustes → Simulación de ejecución** (pestaña Radar). Ese ajuste se guarda en el **servidor** (`GET/POST /api/simulation-settings`, tabla `simulation_settings`), no en el navegador, así que la simulación corre aunque la página esté cerrada. Sin volumen se guarda en memoria y se pierde al reiniciar (vuelve a desactivada). Ajustes: activada (sí/no, por defecto no), **umbral de simulación** (por defecto **0.96**, entre 0 y 1; es distinto del umbral de visualización 1.00 del Radar) y **presupuesto por simulación** B (por defecto **100** USDC; es un ajuste del servidor, independiente del campo "Stake máximo" del navegador).
+**Por defecto está DESACTIVADA.** Se activa en **Ajustes → Simulación de ejecución** (pestaña Radar). Ese ajuste se guarda en el **servidor** (`GET/POST /api/simulation-settings`, tabla `simulation_settings`), no en el navegador, así que la simulación corre aunque la página esté cerrada. Sin Turso ni volumen se guarda en memoria y se pierde al reiniciar (vuelve a desactivada). Ajustes: activada (sí/no, por defecto no), **umbral de simulación** (por defecto **0.96**, entre 0 y 1; es distinto del umbral de visualización 1.00 del Radar) y **presupuesto por simulación** B (por defecto **100** USDC; es un ajuste del servidor, independiente del campo "Stake máximo" del navegador).
 
 **Detección.** Se simula cuando la suma de asks de un mercado es **menor** que el umbral de simulación (con la simulación activada).
 
@@ -223,7 +244,7 @@ Para probar en real con saldo mínimo: wallet de prueba **dedicada** con poco pU
 - Un solo intento por apertura de hueco y por mercado (se rearma cuando la suma vuelve a ser ≥ umbral), y nunca dos lecturas procesándose a la vez.
 - Se bloquea también si la ganancia neta estimada (comisión 0.02 · p · (1 − p) por pata, como la simulación) no es positiva, si faltan datos del libro o si el precio no cae en el tick.
 
-Rearme del kill switch, **solo** por consola en el servicio (no hay endpoint HTTP):
+Rearme del kill switch, **solo** por consola en el servicio (no hay endpoint HTTP). Los scripts usan la misma base que el servidor (Turso si `TURSO_URL` está definida; si la base queda en memoria, no hacen nada):
 
 ```bash
 npm run executor:status                                   # muestra kill switch, pérdida acumulada y exposiciones
@@ -234,7 +255,7 @@ El rearme no borra la pérdida acumulada.
 
 ### Registro de cada intento
 
-Tabla `execution_attempts` (misma SQLite): `created_at`, mercado (`market_id`, `event`, `market`, `yes_token`, `no_token`), `yes_ask`, `no_ask`, `sum`, `threshold`, `max_stake`, `budget`, `tokens`, `stake_yes`, `stake_no`, `fee_est`, `net_profit_est`, `mode` (`dry-run`/`live`), `status` (**`bloqueado`, `dry-run`, `enviado`, `parcial`, `fallido`**), `reason`, `signed`, `yes_order_id`, `no_order_id`, `yes_result`, `no_result`, `loss_usd`, `exposure_open`, `in_flight`, `detected_at`, `calculated_at`, `sent_at`, `finished_at`, `latency_ms`. Sin secretos ni firmas. Tabla `executor_state`: estado del kill switch.
+Tabla `execution_attempts` (misma base: Turso o SQLite local): `created_at`, mercado (`market_id`, `event`, `market`, `yes_token`, `no_token`), `yes_ask`, `no_ask`, `sum`, `threshold`, `max_stake`, `budget`, `tokens`, `stake_yes`, `stake_no`, `fee_est`, `net_profit_est`, `mode` (`dry-run`/`live`), `status` (**`bloqueado`, `dry-run`, `enviado`, `parcial`, `fallido`**), `reason`, `signed`, `yes_order_id`, `no_order_id`, `yes_result`, `no_result`, `loss_usd`, `exposure_open`, `in_flight`, `detected_at`, `calculated_at`, `sent_at`, `finished_at`, `latency_ms`. Sin secretos ni firmas. Tabla `executor_state`: estado del kill switch.
 
 `GET /api/executor` (solo lectura; `POST` responde 405) devuelve `{ config, killSwitch, summary, rows, storage }`. La vista Historial muestra la sección **"Ejecución real (modo de prueba)"** en solo lectura, con un aviso de si la ejecución real está apagada.
 
@@ -248,7 +269,7 @@ Tabla `execution_attempts` (misma SQLite): `created_at`, mercado (`market_id`, `
 1. Crea un proyecto desde el repositorio de GitHub `radar98`.
 2. Deja el start command en `npm start` (también está en `railway.json`).
 3. Railway asigna `PORT` solo. El servidor escucha en `0.0.0.0`.
-4. Agrega el volumen y `DATABASE_PATH` como arriba si quieres conservar el historial.
+4. Para conservar el historial, crea las variables `TURSO_URL` y `TURSO_AUTH_TOKEN` (ver "Crear la base en Turso y conectarla en Railway"). Sin ellas (y sin volumen) todo queda en memoria y se pierde al reiniciar.
 5. Genera el dominio público HTTPS del servicio y ábrelo. El umbral por defecto es 1.00; el navegador escanea cada 30 segundos y el rastreador del servidor cada 2 segundos.
 
 ## Desarrollo local
@@ -257,6 +278,9 @@ Tabla `execution_attempts` (misma SQLite): `created_at`, mercado (`market_id`, `
 npm install
 npm run build   # regenera dist/
 npm start       # http://localhost:5173
-npm test        # historial, simulación y ejecutor (apagado por defecto, bloqueo sin credenciales, tope, kill switch, registro, pata parcial, sin red en dry-run). Sin red: el ejecutor usa dobles.
-node latencia.mjs data/radar98.sqlite LATENCIA.md   # informe de latencia desde una base
+npm test        # historial, simulación, ejecutor y almacenamiento (prioridad Turso/archivo/memoria, fallback, token fuera de los logs). Sin red externa.
+RADAR98_TEST_DB=libsql-file npm test   # las mismas pruebas sobre @libsql/client en modo file: (mismo cliente que Turso, sin la nube)
+RADAR98_TEST_DB=libsql-url RADAR98_TEST_LIBSQL_URL=http://127.0.0.1:8080 RADAR98_TEST_LIBSQL_TOKEN=… npm test   # contra un sqld local (borra sus tablas)
+node latencia.mjs data/radar98.sqlite LATENCIA.md   # informe de latencia desde un archivo
+node latencia.mjs "" LATENCIA.md                    # desde la base del servidor (Turso si TURSO_URL está definida)
 ```
