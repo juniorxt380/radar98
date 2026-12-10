@@ -27,6 +27,8 @@ export async function migrateAll(db) {
 }
 
 export async function openStorage({ env = process.env, log = console, timeoutMs } = {}) {
+  const tursoKeys = Object.keys(env).filter(k => k.toUpperCase().includes("TURSO"));
+  log.log(`Debug entorno: ${env === process.env ? "process.env" : "env inyectado"} · claves con TURSO: ${JSON.stringify(tursoKeys)} · total de claves: ${Object.keys(env).length}`);
   const url = String(env.TURSO_URL ?? "").trim();
   const token = String(env.TURSO_AUTH_TOKEN ?? "").trim();
   const envTimeout = Number(env.TURSO_TIMEOUT_MS);
