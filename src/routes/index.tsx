@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Market, Settings } from "../lib/types";
 import { loadSettings, saveSettings } from "../lib/storage";
@@ -67,6 +67,10 @@ function App() {
     <div className="app">
       <header>
         <h1>RADAR 98</h1>
+        <nav className="nav">
+          <Link to="/" activeOptions={{ exact: true }}>Radar</Link>
+          <Link to="/historial">Historial</Link>
+        </nav>
         <span className="badge">Polymarket mint/merge · cada 30s</span>
       </header>
       <main>
