@@ -3,14 +3,19 @@ import https from "node:https";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { openDb, getHistory, startTracker } from "./gaps.mjs";
-import { getPricedMarketsCached } from "./clob.mjs";
+import { openDb, getHistory, startTracker, DEFAULT_TRACK_INTERVAL_MS } from "./gaps.mjs";
+import { getPricedMarketsCached, createFreshReader, setLatestReading } from "./clob.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, "dist");
 const port = Number(process.env.PORT || 5173);
 const gammaHost = process.env.GAMMA_HOST || "gamma-api.polymarket.com";
 const clobHost = process.env.CLOB_HOST || "clob.polymarket.com";
+// Intervalo del rastreador de historial (ms). Por defecto 2000; mínimo 500 para no saturar la CLOB.
+const envInterval = Number(process.env.TRACK_INTERVAL_MS);
+const trackIntervalMs = Math.max(500, Number.isFinite(envInterval) && envInterval > 0 ? envInterval : DEFAULT_TRACK_INTERVAL_MS);
+const envGammaTtl = Number(process.env.GAMMA_TTL_MS);
+const gammaTtlMs = Number.isFinite(envGammaTtl) && envGammaTtl > 0 ? envGammaTtl : 60000;
 
 // Si no hay DATABASE_PATH: /data/radar98.sqlite cuando /data existe y se puede escribir; si no, data/ junto al servidor.
 function defaultDbPath() {
@@ -92,7 +97,7 @@ const server = http.createServer((req, res) => {
   }
   if (url === "/api/history" || url.startsWith("/api/history?")) {
     try {
-      send(res, 200, JSON.stringify(getHistory(db)), { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      send(res, 200, JSON.stringify({ ...getHistory(db, Date.now(), 1000, { intervalMs: trackIntervalMs }), tracker: trackerInfo() }), { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
     } catch (err) {
       send(res, 500, JSON.stringify({ error: "history_failed", detail: String(err.message || err) }), { "Content-Type": "application/json; charset=utf-8" });
     }
@@ -119,7 +124,17 @@ const server = http.createServer((req, res) => {
   });
 });
 
-const stopTracker = process.env.DISABLE_TRACKER === "1" ? () => {} : startTracker(db, { getMarkets: () => getPricedMarketsCached({ gammaHost, clobHost }), intervalMs: 30000 });
+// El rastreador lee asks frescos de la CLOB (sin la caché de 10 s) cada trackIntervalMs y comparte la lectura
+// con /api/markets, así el navegador no genera peticiones extra.
+const trackerEnabled = process.env.DISABLE_TRACKER !== "1";
+const stopTracker = trackerEnabled
+  ? startTracker(db, { getMarkets: createFreshReader({ gammaHost, clobHost, gammaTtlMs }), intervalMs: trackIntervalMs, onTick: (v) => setLatestReading(v) })
+  : Object.assign(() => {}, { state: null });
+function trackerInfo() {
+  const st = stopTracker.state;
+  return { enabled: trackerEnabled, intervalMs: trackIntervalMs, gammaTtlMs, ticks: st?.ticks ?? 0, lastTickAt: st?.lastTickAt ?? null, lastDurationMs: st?.lastDurationMs ?? null, lastError: st?.lastError ?? null };
+}
+console.log(`Rastreador de historial: ${trackerEnabled ? `cada ${trackIntervalMs} ms (lista de Gamma cada ${gammaTtlMs} ms)` : "desactivado"}`);
 
 server.listen(port, "0.0.0.0", () => {
   console.log(`Radar 98 listening on ${port}`);

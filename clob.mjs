@@ -84,25 +84,56 @@ export function priceCandidates(cands, asks, now = Date.now()) {
   return out;
 }
 
-export async function fetchPricedMarkets({ gammaHost, clobHost, fetchGammaFn = fetchGamma, postBooksFn = postBooks } = {}) {
-  const cands = candidatesFromGamma(await fetchGammaFn(gammaHost));
+async function fetchAsks(cands, { clobHost, postBooksFn = postBooks } = {}) {
   const tokens = cands.flatMap((c) => [c.yesToken, c.noToken]);
   const chunks = [];
   for (let i = 0; i < tokens.length; i += CHUNK) chunks.push(tokens.slice(i, i + CHUNK));
   const asks = new Map();
   let failed = 0;
+  const requestedAt = Date.now();
   // 4 peticiones en paralelo como máximo
   for (let i = 0; i < chunks.length; i += 4) {
     const res = await Promise.allSettled(chunks.slice(i, i + 4).map((c) => postBooksFn(c, clobHost)));
     for (const r of res) { if (r.status === "fulfilled") for (const [k, v] of bestAsks(r.value)) asks.set(k, v); else failed++; }
   }
+  const receivedAt = Date.now();
   if (chunks.length && failed === chunks.length) throw new Error("CLOB /books falló en todas las peticiones");
-  const markets = priceCandidates(cands, asks);
-  return { markets, stats: { gamma: cands.length, priced: markets.length, booksRequests: chunks.length, booksFailed: failed } };
+  return { asks, requests: chunks.length, failed, requestedAt, receivedAt };
 }
 
-// Caché corta para que navegador y rastreador no dupliquen peticiones.
+export async function fetchPricedMarkets({ gammaHost, clobHost, fetchGammaFn = fetchGamma, postBooksFn = postBooks } = {}) {
+  const cands = candidatesFromGamma(await fetchGammaFn(gammaHost));
+  const a = await fetchAsks(cands, { clobHost, postBooksFn });
+  const markets = priceCandidates(cands, a.asks, a.receivedAt);
+  return { markets, requestedAt: a.requestedAt, receivedAt: a.receivedAt,
+    stats: { gamma: cands.length, priced: markets.length, booksRequests: a.requests, booksFailed: a.failed } };
+}
+
+// Lector para el rastreador: la lista de mercados (Gamma) se renueva cada gammaTtlMs, pero los libros de
+// la CLOB se piden frescos en cada llamada (sin la caché de 10 s). Una sola llamada en vuelo a la vez.
+export function createFreshReader({ gammaHost, clobHost, gammaTtlMs = 60000, fetchGammaFn = fetchGamma, postBooksFn = postBooks } = {}) {
+  let cands = null, candsAt = 0, pending = null;
+  const read = async () => {
+    if (!cands || Date.now() - candsAt >= gammaTtlMs) {
+      try { cands = candidatesFromGamma(await fetchGammaFn(gammaHost)); candsAt = Date.now(); }
+      catch (e) { if (!cands) throw e; } // si Gamma falla, se sigue con la lista anterior
+    }
+    const a = await fetchAsks(cands, { clobHost, postBooksFn });
+    const markets = priceCandidates(cands, a.asks, a.receivedAt);
+    return { markets, requestedAt: a.requestedAt, receivedAt: a.receivedAt,
+      stats: { gamma: cands.length, priced: markets.length, booksRequests: a.requests, booksFailed: a.failed } };
+  };
+  return () => {
+    if (pending) return pending;
+    pending = read().finally(() => { pending = null; });
+    return pending;
+  };
+}
+
+// Caché corta para que el navegador no dispare peticiones de más. Si el rastreador publicó una lectura
+// fresca con setLatestReading(), se usa esa.
 let cache = { at: 0, value: null, pending: null };
+export function setLatestReading(value, at = Date.now()) { cache = { ...cache, at, value }; }
 export function getPricedMarketsCached(opts = {}, ttlMs = 10000) {
   const now = Date.now();
   if (cache.value && now - cache.at < ttlMs) return Promise.resolve(cache.value);
